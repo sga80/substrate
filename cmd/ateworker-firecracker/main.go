@@ -102,7 +102,7 @@ type AteWorkerService struct {
 	// Atomic rather than lock-guarded: gracefulShutdown sets it before it tries to
 	// take lock, precisely so an RPC that arrives while it is still waiting is
 	// turned away instead of queueing behind it.
-	shuttingDown atomic.Bool
+	shuttingDown atomic.Bool //nolint:unused // not read yet; gracefulShutdown is still a stub
 
 	// epoch is the epoch this process registered with. It starts no workload
 	// before registering.
@@ -129,14 +129,14 @@ type AteWorkerService struct {
 	usage *workerstats.UsageEmitter
 
 	// Guards actors, draining, and mutable hostedActor fields.
-	actorsMu sync.RWMutex
+	actorsMu sync.RWMutex //nolint:unused // not read yet; no code takes this lock until actor admission is implemented
 	// guestSlots bounds the guest reads of the sweeps and initial readings
 	// together to statsFanOut at once.
 	guestSlots chan struct{}
 	// Keyed by actor UID.
 	actors map[string]*hostedActor
 	// Actors undergoing network cleanup still count against capacity.
-	draining  int
+	draining  int //nolint:unused // not read yet; set once network cleanup is implemented
 	maxActors int
 }
 

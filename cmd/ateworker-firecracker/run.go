@@ -30,6 +30,8 @@ var actorOverhead = &ateletpb.RuntimeOverhead{MemoryBytes: 4 << 20, MemoryBytesP
 
 // TODO: we need to revisit this for firecracker
 // runningActor holds the live state for one actor's micro-VM.
+//
+//nolint:unused // not constructed yet; scaffolding for the TODO above
 type runningActor struct {
 	// executionUID identifies this run or restore. Immutable once published.
 	executionUID string

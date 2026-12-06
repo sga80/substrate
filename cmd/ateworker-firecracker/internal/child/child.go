@@ -24,8 +24,8 @@ import (
 // Process is a started subprocess. A goroutine waits on it from the start, so
 // it never lingers as a zombie, whether it is stopped or dies on its own.
 type Process struct {
-	cmd      *exec.Cmd
-	done     chan struct{}
-	state    *os.ProcessState
-	stopping atomic.Bool
+	cmd      *exec.Cmd        //nolint:unused // not read yet; scaffolding for the TODO above
+	done     chan struct{}    //nolint:unused // not read yet; scaffolding for the TODO above
+	state    *os.ProcessState //nolint:unused // not read yet; scaffolding for the TODO above
+	stopping atomic.Bool      //nolint:unused // not read yet; scaffolding for the TODO above
 }
