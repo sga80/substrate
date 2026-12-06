@@ -85,7 +85,7 @@ func (e *Env) DeployAteSystem(ctx context.Context, opts DeployOptions) error {
 	if err := e.CheckCSIDriver(opts.SetupCSI); err != nil {
 		return err
 	}
-	gvisor, microvm, err := parseSandboxClasses(opts.SandboxClasses)
+	gvisor, microvm, firecracker, err := parseSandboxClasses(opts.SandboxClasses)
 	if err != nil {
 		return err
 	}
@@ -105,6 +105,14 @@ func (e *Env) DeployAteSystem(ctx context.Context, opts DeployOptions) error {
 	var microvmPrep *microVMPrepared
 	if microvm {
 		microvmPrep, err = e.prepareMicroVMDeps(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	var fcPrep *FirecrackerPrepared
+	if firecracker {
+		log.Step("deploy_firecracker")
+		fcPrep, err = e.PrepareFirecrackerVMDeps(ctx)
 		if err != nil {
 			return err
 		}
@@ -199,6 +207,11 @@ func (e *Env) DeployAteSystem(ctx context.Context, opts DeployOptions) error {
 	}
 	if microvmPrep != nil {
 		if err := e.applyMicroVMSandboxConfig(ctx, microvmPrep); err != nil {
+			return err
+		}
+	}
+	if fcPrep != nil {
+		if err := e.applyFirecrackerSandboxConfig(ctx, fcPrep); err != nil {
 			return err
 		}
 	}
@@ -717,13 +730,21 @@ func (e *Env) DeployAtenet(ctx context.Context) error {
 func (e *Env) DeploySandboxConfig(ctx context.Context, sandboxClasses string) error {
 	log.Step("deploy_sandboxconfig")
 
-	gvisor, microvm, err := parseSandboxClasses(sandboxClasses)
+	gvisor, microvm, firecracker, err := parseSandboxClasses(sandboxClasses)
 	if err != nil {
 		return err
 	}
 	var microvmPrep *microVMPrepared
 	if microvm {
 		microvmPrep, err = e.prepareMicroVMDeps(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	var fcPrep *FirecrackerPrepared
+	if firecracker {
+		log.Step("deploy_firecracker")
+		fcPrep, err = e.PrepareFirecrackerVMDeps(ctx)
 		if err != nil {
 			return err
 		}
@@ -736,7 +757,14 @@ func (e *Env) DeploySandboxConfig(ctx context.Context, sandboxClasses string) er
 		return err
 	}
 	if microvmPrep != nil {
-		return e.applyMicroVMSandboxConfig(ctx, microvmPrep)
+		if err := e.applyMicroVMSandboxConfig(ctx, microvmPrep); err != nil {
+			return err
+		}
+	}
+	if fcPrep != nil {
+		if err := e.applyFirecrackerSandboxConfig(ctx, fcPrep); err != nil {
+			return err
+		}
 	}
 	return nil
 }
