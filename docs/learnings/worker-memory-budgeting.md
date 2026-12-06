@@ -1,3 +1,7 @@
+---
+docsite: false
+---
+
 # Worker Memory Budgeting and Snapshot-Write Headroom
 
 How a worker divides its pod's memory limit between its own operation,

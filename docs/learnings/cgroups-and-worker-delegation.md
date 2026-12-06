@@ -1,3 +1,7 @@
+---
+docsite: false
+---
+
 # cgroups and Worker Delegation
 
 Personal learning notes, written while figuring out `internal/ateworker/cgroup`

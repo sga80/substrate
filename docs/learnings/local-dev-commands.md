@@ -1,3 +1,7 @@
+---
+docsite: false
+---
+
 # Local Firecracker Dev: Command Reference
 
 The commands that take a checkout from "code compiles" to "a `firecracker`

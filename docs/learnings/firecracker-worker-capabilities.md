@@ -1,3 +1,7 @@
+---
+docsite: false
+---
+
 # Firecracker Worker: Security Context and Capabilities
 
 Derivation of the Linux capability set `ateworker-firecracker`'s pod needs,

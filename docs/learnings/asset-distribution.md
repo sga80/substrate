@@ -1,3 +1,7 @@
+---
+docsite: false
+---
+
 # Sandbox Asset Distribution: SandboxConfig to Local File Path
 
 How a sandbox runtime's binaries (Firecracker, Cloud Hypervisor, `runsc`,
