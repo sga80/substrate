@@ -1,6 +1,6 @@
 //go:build linux
 
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -59,7 +59,7 @@ func failedRestoreRootfs(t *testing.T, actorUID string, overlays bool) *ateworke
 		}
 		// Detach the overlays even if the cleanup under test leaves them, so
 		// t.TempDir can remove the bundle.
-		t.Cleanup(func() { _ = imagecache.UnmountAllUnder(dirs.GetOciBundleDir()) })
+		t.Cleanup(func() { _ = imagecache.UnmountBundlesUnder(dirs.GetOciBundleDir()) })
 	}
 	if _, err := (&AteWorkerService{}).buildActorContainers(actorUID, dirs, containers); err != nil {
 		t.Fatalf("buildActorContainers: %v", err)

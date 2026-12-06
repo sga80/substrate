@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -32,7 +32,7 @@ import (
 )
 
 // DeleteActor executes the workflow to delete an actor. Idempotent.
-func (w *ActorWorkflow) DeleteActor(ctx context.Context, actorRef resources.ActorRef, precondition store.DeletePreconditions) (*ateapi.Actor, error) {
+func (w *ActorWorkflow) DeleteActor(ctx context.Context, actorRef resources.ActorRef, precondition store.Precondition) (*ateapi.Actor, error) {
 	ctx = preview.ContextWithOptIn(ctx)
 	ctx, lease, err := w.acquireActorLease(ctx, actorRef)
 	if err != nil {
@@ -51,13 +51,14 @@ func (w *ActorWorkflow) DeleteActor(ctx context.Context, actorRef resources.Acto
 	// TODO: Ensure GC collects all the remaining resources if the cleanup fails.
 	var errs []error
 	// Cleanup stays best-effort: an unresolvable template is recorded and
-	// the remaining steps run without it, like a missing one.
-	actorTemplate, err := resolveActorTemplate(ctx, w.store, actor)
-	if errors.Is(err, errActorTemplateNotFound) {
-		actorTemplate, err = nil, nil
+	// the remaining steps run without it, like a missing one, except for
+	// deleting the volumes.
+	actorTemplate, templateErr := resolveActorTemplate(ctx, w.store, actor)
+	if errors.Is(templateErr, errActorTemplateNotFound) {
+		actorTemplate, templateErr = nil, nil
 	}
-	if err != nil {
-		errs = append(errs, fmt.Errorf("while fetching actor template: %w", err))
+	if templateErr != nil {
+		errs = append(errs, fmt.Errorf("while fetching actor template: %w", templateErr))
 	}
 
 	var atletTerminatedErr, volumesDetachedErr error
@@ -70,20 +71,31 @@ func (w *ActorWorkflow) DeleteActor(ctx context.Context, actorRef resources.Acto
 		errs = append(errs, volumesDetachedErr)
 	}
 
-	// Release worker if atelet termination and volume detachment did not fail.
+	// Release the worker and delete the volumes only if atelet termination
+	// and volume detachment did not fail. A volume may still be mounted on
+	// the node otherwise, and the retry needs its ExternalVolume to unmount
+	// it.
 	if atletTerminatedErr == nil && volumesDetachedErr == nil {
-		if actor, err = w.ensureWorkerReleased(ctx, actorRef, actor); err != nil {
+		// A failed release returns no actor, so the steps below keep the
+		// one read before it.
+		if released, err := w.ensureWorkerReleased(ctx, actorRef, actor); err != nil {
 			errs = append(errs, fmt.Errorf("while releasing worker: %w", err))
+		} else {
+			actor = released
+		}
+		// Deleting a volume whose ID was never recorded needs the template.
+		// When the template could not be read, the volumes are left for the
+		// retry, so an unread template is not taken for a deleted one.
+		if templateErr != nil && len(actor.GetStatus().GetExternalVolumes()) > 0 {
+			slog.WarnContext(ctx, "skipping deleting volumes because the actor template could not be read", slog.Any("actor", actorRef))
+		} else if err := w.ensureVolumesDeleted(ctx, actor, actorTemplate); err != nil {
+			errs = append(errs, fmt.Errorf("while deleting volumes: %w", err))
 		}
 	} else {
-		slog.WarnContext(ctx, "skipping releasing worker due to atelet termination or volume detachment failure",
+		slog.WarnContext(ctx, "skipping releasing worker and deleting volumes due to atelet termination or volume detachment failure",
 			slog.Any("actor", actorRef),
 			slog.Any("atletTerminatedErr", atletTerminatedErr),
 			slog.Any("volumesDetachedErr", volumesDetachedErr))
-	}
-
-	if err := w.ensureVolumesDeleted(ctx, actor); err != nil {
-		errs = append(errs, fmt.Errorf("while deleting volumes: %w", err))
 	}
 
 	if err := w.ensureExternalSnapshotsReleased(ctx, actor); err != nil {
@@ -107,25 +119,9 @@ func (w *ActorWorkflow) ensureAteletTerminated(ctx context.Context, actorRef res
 		return nil
 	}
 
-	workerPodUID := ""
-	if assignment := actor.GetStatus().GetWorkerAssignment(); assignment != nil {
-		workerPodUID = assignment.GetWorkerPodUid()
-		if workerName := assignment.GetWorker().GetName(); workerName != "" {
-			// Ask whether the worker still HOSTS this actor, not whether its one
-			// assignment happens to be this actor: a worker hosting several is the
-			// ordinary case, and the others are none of this delete's business.
-			hosted, err := workerHostsActor(ctx, w.store, workerName, actor.GetMetadata().GetUid())
-			if err != nil {
-				return err
-			}
-			if !hosted {
-				slog.InfoContext(ctx, "worker is no longer assigned to this actor, skipping worker workload termination",
-					slog.String("worker", workerName),
-					slog.Any("actor", actorRef))
-				workerPodUID = ""
-			}
-		}
-	}
+	// An actor names a worker only while the worker holds its assignment, so
+	// with no worker named there is no workload to terminate, only node state.
+	workerPodUID := actor.GetStatus().GetWorkerAssignment().GetWorkerPodUid()
 
 	conn, err := w.dialer.DialForAteletOnNode(nodeName)
 	if errors.Is(err, ErrNoAteletOnNode) {
@@ -147,21 +143,34 @@ func (w *ActorWorkflow) ensureAteletTerminated(ctx context.Context, actorRef res
 
 	client := ateletpb.NewAteletClient(conn)
 
+	volumes, err := resolveActorVolumes(ctx, w.store, actor)
+	if err != nil {
+		return err
+	}
 	var workloadSpec *ateletpb.WorkloadSpec
 	if actorTemplate != nil {
-		spec, err := workloadSpecFromActorTemplate(actorTemplate, actor, nil)
-		if err != nil {
+		spec, err := workloadSpecFromActorTemplate(actorTemplate, volumes, nil)
+		switch {
+		case errors.Is(err, errVolumeNotProvisioned):
+			// An earlier attempt of a delete already removed the volume's
+			// ExternalVolume, so its handle is gone.
+			slog.WarnContext(ctx, "a mounted volume is no longer recorded, constructing fallback workload spec for atelet terminate",
+				slog.String("actor", actorRef.Name), slog.Any("err", err))
+		case err != nil:
 			return err
+		default:
+			workloadSpec = spec
 		}
-		workloadSpec = spec
 	} else {
-		// When the template is missing/deleted, build a fallback workload spec with
-		// all external volumes recorded on the actor so atelet can unmount them on the node.
 		slog.WarnContext(ctx, "actor template not found, constructing fallback workload spec for atelet terminate",
 			slog.String("actor", actorRef.Name),
 			slog.String("templateAtespace", actor.GetActorTemplate().GetAtespace()),
 			slog.String("templateName", actor.GetActorTemplate().GetName()))
-		workloadSpec = fallbackWorkloadSpec(actor)
+	}
+	if workloadSpec == nil {
+		// The fallback spec carries the external volumes still recorded for
+		// the actor, so atelet can unmount them on the node.
+		workloadSpec = fallbackWorkloadSpec(volumes)
 	}
 
 	req := &ateletpb.TerminateRequest{
@@ -188,30 +197,28 @@ func (w *ActorWorkflow) ensureAteletTerminated(ctx context.Context, actorRef res
 // fallbackWorkloadSpec is the spec to terminate an actor with when its template
 // cannot be resolved, whether deleted or never readable from the caller. Only
 // the external volumes recorded on the actor are carried, because atelet still
-// unmounts them from the node. A volume with no StorageVolumeId was never
+// unmounts them from the node. A volume with no CSI volume was never
 // provisioned (e.g. the actor failed while PENDING), so there is nothing
 // mounted to name.
-func fallbackWorkloadSpec(actor *ateapi.Actor) *ateletpb.WorkloadSpec {
+func fallbackWorkloadSpec(volumes []actorVolume) *ateletpb.WorkloadSpec {
 	// Given that external volumes has been in the codebase for a while and
 	// its preview-ness is solely around the API, and that the impact of
 	// disabling the gate while in use would be an orphaned volume
 	// attachment, we are NOT checking the ExternalVolumes gate in the
 	// delete/suspend path.
 	spec := &ateletpb.WorkloadSpec{}
-	if preview.IsEnabled(preview.GateExternalVolumes) {
-		for _, vol := range actor.GetStatus().GetExternalVolumes().GetVolumes() {
-			if vol.GetStorageVolumeId() == "" {
-				continue
-			}
-			spec.Volumes = append(spec.Volumes, &ateletpb.Volume{
-				Name: vol.GetName(),
-				External: &ateletpb.ExternalVolumeSource{
-					StorageVolumeId: vol.GetStorageVolumeId(),
-					VolumeType:      vol.GetVolumeType(),
-					VolumeContext:   vol.GetVolumeContext(),
-				},
-			})
+	for _, vol := range volumes {
+		if vol.csi == nil {
+			continue
 		}
+		spec.Volumes = append(spec.Volumes, &ateletpb.Volume{
+			Name: vol.name,
+			External: &ateletpb.ExternalVolumeSource{
+				StorageVolumeId: vol.csi.GetVolumeId(),
+				DriverName:      vol.csi.GetDriverName(),
+				VolumeContext:   vol.csi.GetVolumeContext(),
+			},
+		})
 	}
 	return spec
 }
@@ -226,93 +233,42 @@ func (w *ActorWorkflow) ensureVolumesDetachedForDelete(ctx context.Context, acto
 	// disabling the gate while in use would be an orphaned volume
 	// attachment, we are NOT checking the ExternalVolumes gate in the
 	// delete/suspend path.
-	return detachActorVolumes(ctx, w.pluginRegistry, actor, actorTemplate, "delete")
+	volumes, err := resolveActorVolumes(ctx, w.store, actor)
+	if err != nil {
+		return err
+	}
+	return detachActorVolumes(ctx, w.pluginRegistry, actor, volumes, actorTemplate, "delete")
 }
 
-// ensureWorkerReleased releases the worker assigned to the actor.
-// releaseAssignmentWithoutBacklink releases an assignment the Actor does not
-// reference, found by Actor UID. Absent is the ordinary case and not an error:
-// most Actors reaching here really were released already.
-func (w *ActorWorkflow) releaseAssignmentWithoutBacklink(ctx context.Context, actor *ateapi.Actor) error {
-	actorUID := actor.GetMetadata().GetUid()
-	workerName, err := w.store.FindWorkerHostingActor(ctx, actorUID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			markSkipped(ctx, "worker already released")
-			return nil
-		}
-		return fmt.Errorf("while looking for a worker still hosting actor %s: %w", actorUID, err)
-	}
-
-	// Read only to learn whether the Worker is still there; the release itself
-	// is guarded by the assignment key.
-	if _, err := w.store.GetWorker(ctx, workerName); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			markSkipped(ctx, "worker already released")
-			return nil
-		}
-		return fmt.Errorf("while getting worker %s to release: %w", workerName, err)
-	}
-
-	slog.InfoContext(ctx, "Releasing an assignment the Actor does not reference",
-		slog.String("worker", workerName), slog.String("actor_uid", actorUID))
-	_, err = w.store.ReleaseActorFromWorker(ctx, workerName, actorUID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil
-		}
-		return fmt.Errorf("while releasing worker %s: %w", workerName, err)
-	}
-	return nil
-}
-
+// ensureWorkerReleased releases the worker assigned to the actor. An actor
+// with no worker assignment holds no assignment row either.
 func (w *ActorWorkflow) ensureWorkerReleased(ctx context.Context, actorRef resources.ActorRef, actor *ateapi.Actor) (updated *ateapi.Actor, err error) {
 	ctx, done := stepSpan(ctx, "ReleaseWorker")
 	defer func() { err = done(err) }()
 
 	if actor.GetStatus().GetWorkerAssignment() == nil {
-		// An Actor with no backlink may still be bound. The assignment commits
-		// before the Actor is updated to point at it, so a crash in between
-		// leaves a row nothing on the Actor names. Releasing by Actor UID is
-		// what recovers it; skipping would leave its share of the Worker's
-		// capacity booked until the Worker itself went away. The resume path
-		// recovers the same window through workerHoldingStaleClaim.
-		return actor, w.releaseAssignmentWithoutBacklink(ctx, actor)
+		markSkipped(ctx, "worker already released")
+		return actor, nil
 	}
 
+	// Read again for the version the earlier steps left.
 	latestActor, err := w.store.GetActor(ctx, actorRef)
 	if err != nil {
 		return nil, err
 	}
-
-	if latestActor.GetStatus().GetWorkerAssignment() != nil {
-		_, err := releaseWorker(ctx, w.store, latestActor)
-		if err != nil {
-			return nil, err
-		}
-
-		latestActor, err = w.store.GetActor(ctx, actorRef)
-		if err != nil {
-			return nil, err
-		}
-
-		updatedActor, err := w.store.UpdateActor(ctx, actorRef, store.PreconditionFrom(latestActor), func(dbActor *ateapi.Actor) error {
-			if dbActor.Status != nil {
-				clearLocalSnapshots(dbActor.Status)
-				dbActor.Status.AssignedNode = ""
-				dbActor.Status.WorkerAssignment = nil
-			}
-			return nil
-		})
-		if err != nil {
-			if errors.Is(err, store.ErrVersionConflict) {
-				return nil, apierror.Aborted("concurrent update conflict, please retry")
-			}
-			return nil, err
-		}
-		latestActor = updatedActor
+	// The uid is the deleted Actor's. A delete that lost its lease can re-read
+	// an Actor recreated under the same name, and must not release it.
+	precondition := store.Precondition{UID: actor.GetMetadata().GetUid(), Version: latestActor.GetMetadata().GetVersion()}
+	updatedActor, err := w.store.UpdateActorAndRelease(ctx, actorRef, precondition, func(dbActor *ateapi.Actor) error {
+		clearLocalSnapshots(dbActor.Status)
+		dbActor.Status.AssignedNode = ""
+		dbActor.Status.WorkerAssignment = nil
+		return nil
+	})
+	if err != nil {
+		return nil, actorWriteError(actorRef, precondition.UID, err)
 	}
-	return latestActor, nil
+	return updatedActor, nil
 }
 
 var errAlreadyMarked = errors.New("already marked for deletion")
@@ -320,7 +276,7 @@ var errAlreadyMarked = errors.New("already marked for deletion")
 // ensureMarkedDeleting sets the actor's delete_time, checking precondition,
 // and moves it to DELETING, returning the stored copy. Skips when a previous
 // attempt already marked the actor.
-func (w *ActorWorkflow) ensureMarkedDeleting(ctx context.Context, actorRef resources.ActorRef, precondition store.DeletePreconditions) (updated *ateapi.Actor, err error) {
+func (w *ActorWorkflow) ensureMarkedDeleting(ctx context.Context, actorRef resources.ActorRef, precondition store.Precondition) (updated *ateapi.Actor, err error) {
 	ctx, done := stepSpan(ctx, "MarkDeleting")
 	defer func() { err = done(err) }()
 
@@ -339,13 +295,13 @@ func (w *ActorWorkflow) ensureMarkedDeleting(ctx context.Context, actorRef resou
 	}
 	if err != nil {
 		if errors.Is(err, store.ErrUIDConflict) {
-			return nil, apierror.Aborted("Actor %s does not have uid %s", actorRef, precondition.UID)
+			return nil, apierror.Aborted("Actor %s does not have uid %s", actorRef, precondition.UID).WithCause(err)
 		}
 		if errors.Is(err, store.ErrVersionConflict) {
-			return nil, apierror.Aborted("concurrent update conflict, please retry")
+			return nil, apierror.Aborted("concurrent update conflict, please retry").WithCause(err)
 		}
 		if errors.Is(err, store.ErrNotFound) {
-			return nil, apierror.NotFound("Actor %s not found", actorRef)
+			return nil, apierror.NotFound("Actor %s not found", actorRef).WithCause(err)
 		}
 		return nil, fmt.Errorf("while marking actor for deletion: %w", err)
 	}
@@ -353,9 +309,11 @@ func (w *ActorWorkflow) ensureMarkedDeleting(ctx context.Context, actorRef resou
 	return storedActor, nil
 }
 
-// ensureVolumesDeleted removes the actor's external volumes. Volume deletion
-// is idempotent, so a re-entered workflow can safely run it again. It assumes a no-op success if volume is not found
-func (w *ActorWorkflow) ensureVolumesDeleted(ctx context.Context, actor *ateapi.Actor) (err error) {
+// ensureVolumesDeleted removes the actor's external volumes and the
+// ExternalVolumes that record them. Volume deletion is idempotent, so a
+// re-entered workflow can safely run it again. It assumes a no-op success if
+// the volume or its record is not found.
+func (w *ActorWorkflow) ensureVolumesDeleted(ctx context.Context, actor *ateapi.Actor, actorTemplate *ateapi.ActorTemplate) (err error) {
 	ctx, done := stepSpan(ctx, "DeleteVolumes")
 	defer func() { err = done(err) }()
 
@@ -369,7 +327,7 @@ func (w *ActorWorkflow) ensureVolumesDeleted(ctx context.Context, actor *ateapi.
 	// disabling the gate while in use would be an orphaned volume
 	// attachment, we are NOT checking the ExternalVolumes gate in the
 	// delete/suspend path.
-	if err := deleteActorVolumes(ctx, w.pluginRegistry, actor.GetMetadata().GetUid(), actor.GetStatus().GetExternalVolumes().GetVolumes()); err != nil {
+	if err := deleteActorVolumes(ctx, w.pluginRegistry, w.store, w.store, actor, actorTemplate); err != nil {
 		return apierror.Internal("while deleting actor volumes: %v", err)
 	}
 	return nil
@@ -450,17 +408,22 @@ func (w *ActorWorkflow) finalizeDeleted(ctx context.Context, actor *ateapi.Actor
 	// Only the uid guards the delete. The mark already committed this
 	// incarnation to deletion, and a later write such as an UpdateActor RPC,
 	// which takes no actor lease, must not block removing the row.
-	precondition := store.DeletePreconditions{UID: actor.GetMetadata().GetUid()}
+	precondition := store.Precondition{UID: actor.GetMetadata().GetUid()}
 	deleted, err := w.store.DeleteActor(ctx, actorRef, precondition)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return nil, apierror.NotFound("Actor %s not found", actorRef)
+			return nil, apierror.NotFound("Actor %s not found", actorRef).WithCause(err)
 		}
 		if errors.Is(err, store.ErrUIDConflict) {
-			return nil, apierror.Aborted("Actor %s does not have uid %s", actorRef, precondition.UID)
+			return nil, apierror.Aborted("Actor %s does not have uid %s", actorRef, precondition.UID).WithCause(err)
 		}
 		if errors.Is(err, store.ErrVersionConflict) {
-			return nil, apierror.Aborted("concurrent update conflict, please retry")
+			return nil, apierror.Aborted("concurrent update conflict, please retry").WithCause(err)
+		}
+		if errors.Is(err, store.ErrFailedPrecondition) {
+			// The release step cleared the Actor's worker assignment, and
+			// only a resume, which refuses a DELETING Actor, sets it again.
+			return nil, apierror.Internal("Actor %s names a worker after its release", actorRef).WithCause(err)
 		}
 		return nil, fmt.Errorf("while deleting actor from DB: %w", err)
 	}

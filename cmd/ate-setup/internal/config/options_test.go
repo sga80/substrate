@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -41,7 +41,9 @@ type Options struct {
 	CordonSystemInfraComponents    bool
 	FakeDataPlane                  bool
 	E2ETuning                      bool
+	Pprof                          string
 	AdditionalEgressExtprocService string
+	EgressUpstreamCABundle         string
 	CredentialProvider             string
 	OtlpEndpoint                   string
 
@@ -89,7 +91,9 @@ func optionsFlagSet(opts Options) (*pflag.FlagSet, error) {
 		{"atenet-dataplane", opts.Router},
 		{"rollout-timeout", opts.RolloutTimeout},
 		{"cluster-size", opts.ClusterSize},
+		{"pprof", opts.Pprof},
 		{"experimental-additional-egress-extproc-service", opts.AdditionalEgressExtprocService},
+		{"egress-upstream-ca-bundle-configmap", opts.EgressUpstreamCABundle},
 		{"credential-provider", opts.CredentialProvider},
 		{"otlp-endpoint", opts.OtlpEndpoint},
 		{"image-repo", opts.ImageRepo},

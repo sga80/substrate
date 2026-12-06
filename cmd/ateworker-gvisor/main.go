@@ -1,6 +1,6 @@
 //go:build linux
 
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -31,6 +31,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"cloud.google.com/go/compute/metadata"
 	"github.com/spf13/pflag"
@@ -43,11 +44,13 @@ import (
 	"go.ate.dev/substrate/internal/ateworker"
 	"go.ate.dev/substrate/internal/ateworker/actornet"
 	"go.ate.dev/substrate/internal/ateworker/cgroup"
+	"go.ate.dev/substrate/internal/ateworker/memborrow"
 	"go.ate.dev/substrate/internal/ateworker/phaselog"
 	"go.ate.dev/substrate/internal/ateworker/pid1"
 	"go.ate.dev/substrate/internal/ateworker/register"
 	"go.ate.dev/substrate/internal/ateworkervalidation"
 	"go.ate.dev/substrate/internal/atunnel"
+	"go.ate.dev/substrate/internal/bootid"
 	"go.ate.dev/substrate/internal/imagecache"
 	"go.ate.dev/substrate/internal/nodepath"
 	"go.ate.dev/substrate/internal/ocispec"
@@ -56,15 +59,39 @@ import (
 	"go.ate.dev/substrate/internal/proto/ateworkerpb"
 	"go.ate.dev/substrate/internal/resources"
 	"go.ate.dev/substrate/internal/serverboot"
+	"go.ate.dev/substrate/internal/serverboot/pprofserver"
 	"go.ate.dev/substrate/internal/sizing"
+	"go.ate.dev/substrate/internal/snapshotcache"
 	"go.ate.dev/substrate/internal/version"
 	"go.ate.dev/substrate/internal/wakeupprobe"
 	"go.ate.dev/substrate/internal/workerstats"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/reflection"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 )
+
+func checkCoreTagsSupported() bool {
+	var cookie uint64
+	_, _, errno := unix.Syscall6(
+		unix.SYS_PRCTL,
+		unix.PR_SCHED_CORE,
+		unix.PR_SCHED_CORE_GET,
+		0,
+		unix.PR_SCHED_CORE_SCOPE_THREAD,
+		uintptr(unsafe.Pointer(&cookie)),
+		0,
+	)
+	switch errno {
+	case 0:
+		return true
+	case unix.EINVAL, unix.ENOSYS, unix.ENODEV:
+		return false
+	default:
+		panic(fmt.Sprintf("prctl(PR_SCHED_CORE_GET) failed: %v", errno))
+	}
+}
 
 func flagsConfigPath() string {
 	path := "internal_flags.json"
@@ -79,6 +106,7 @@ var (
 	podIPs = pflag.String("pod-ips", "", "The comma-separated IPs of the current pod")
 
 	tunnelConfig = atunnel.RegisterFlags(pflag.CommandLine)
+	pprofCfg     = pprofserver.RegisterFlags(pflag.CommandLine)
 
 	readinessListenAddress = pflag.String("readiness-listen-address", "0.0.0.0:8080", "Address for the HTTP /readyz and /healthz probes")
 	maxActors              = pflag.Int("max-actors", 1000, "How many actors this worker will host at once")
@@ -92,13 +120,6 @@ var (
 		"Unix socket of atelet's OTLP relay to export telemetry through, keeping it off the pod network. Empty, or absent at startup, exports directly to OTEL_EXPORTER_OTLP_ENDPOINT instead.")
 )
 
-// memoryReservedBytes is how much of the worker pod's memory limit we keep from
-// actors: the worker process itself, and the page cache of checkpoints in
-// flight, which leaves the actor's own cgroup with its sentry (see
-// isolateCheckpointCache). Otherwise an actor's sentry and gofers are charged
-// to its own cgroup, so gVisor reports no actor overhead.
-const memoryReservedBytes = 64 << 20
-
 // minUsageSampleInterval is the floor of --usage-sample-interval, the same as
 // atelet's poll interval floor.
 const minUsageSampleInterval = 50 * time.Second
@@ -109,8 +130,14 @@ const minUsageSampleInterval = 50 * time.Second
 // kubelet SIGKILL of ateworker itself.
 const workloadGracePeriod = 30 * time.Minute
 
+// workerMaxProcs caps GOMAXPROCS of the worker on hosts with more CPUs, so it
+// holds few idle threads there (see pid1.Options). The worker waits for runsc
+// and proxies its actors' traffic. Procs are later scaled as actors get
+// created.
+const workerMaxProcs = 16
+
 func main() {
-	pid1.RunIfPID1()
+	pid1.RunIfPID1(pid1.Options{MaxProcs: workerMaxProcs})
 	pflag.Parse()
 	if *showVersion {
 		fmt.Println(version.String())
@@ -134,8 +161,12 @@ func do(ctx context.Context) error {
 	if err := serverboot.SetLogLevel(*logLevelFlag); err != nil {
 		return err
 	}
-	if err := preview.Init(*previewFlags...); err != nil {
+	previewGates, err := preview.New(*previewFlags...)
+	if err != nil {
 		return fmt.Errorf("invalid --preview: %w", err)
+	}
+	if err := pprofCfg.Validate(); err != nil {
+		return fmt.Errorf("invalid pprof configuration: %w", err)
 	}
 
 	slog.InfoContext(ctx, "ateworker booting", slog.String("version", version.Version))
@@ -144,6 +175,10 @@ func do(ctx context.Context) error {
 	}
 	if *usageSampleInterval < minUsageSampleInterval {
 		return fmt.Errorf("--usage-sample-interval must be at least %v, got %v", minUsageSampleInterval, *usageSampleInterval)
+	}
+	bootID, err := bootid.Read(bootid.Path)
+	if err != nil {
+		return err
 	}
 
 	const serviceName = "ateworker-gvisor"
@@ -185,6 +220,7 @@ func do(ctx context.Context) error {
 		serverboot.Fatal(ctx, "Failed to initialize metrics", err)
 	}
 	defer serverboot.ShutdownProvider("MeterProvider", mp.Shutdown)
+	go pprofserver.Start(ctx, pprofCfg)
 
 	lp, err := serverboot.InitLogging(ctx, serverboot.LoggingOptions{
 		ServiceName:  serviceName,
@@ -239,13 +275,19 @@ func do(ctx context.Context) error {
 		return err
 	}
 
-	actorLogger := actorlog.NewActorLogger(syncedWriter, metadata.OnGCE())
-	tunnel, err := atunnel.Start(ctx, *tunnelConfig, actornet.ActorHTTPUpstream)
+	workerPodIPs := register.ParsePodIPs(*podIPs)
+	ipv6ActorNetworking := previewGates.IsEnabled(preview.GateActorIPv6)
+	families, err := actornet.IPFamiliesForPodIPs(workerPodIPs, ipv6ActorNetworking)
 	if err != nil {
 		return err
 	}
-	ateworkerService := NewService(tunnel, actorLogger, *maxActors, flags)
-	ateworkerService.throttleMemory = psiEnabled(defaultCgroupRoot)
+	actorLogger := actorlog.NewActorLogger(syncedWriter, metadata.OnGCE())
+	tunnel, err := atunnel.Start(ctx, *tunnelConfig, actornet.ActorHTTPUpstream, mp.Meter(serviceName))
+	if err != nil {
+		return err
+	}
+	ateworkerService := NewService(tunnel, actorLogger, *maxActors, flags, bootID, families)
+	ateworkerService.throttleMemory = cgroup.PSIEnabled(defaultCgroupRoot)
 	if !ateworkerService.throttleMemory {
 		slog.WarnContext(ctx, "Kernel has no cgroup memory pressure (PSI), so sandboxes keep memory.max and an OOM kill in one can restart the worker")
 	}
@@ -268,8 +310,10 @@ func do(ctx context.Context) error {
 	)
 	ateworkerpb.RegisterWorkerServer(svr, ateworkerService)
 	reflection.Register(svr)
+	var sandboxRuntimes register.SandboxRuntimes
 	readiness := &serverboot.Readiness{}
 	readiness.AddCheck("registered", ateworkerService.epoch.Registered)
+	readiness.AddCheck("sandbox-runtimes", sandboxRuntimes.Reported)
 
 	// Trap SIGTERM (sent by the kubelet at the start of the pod's termination
 	// grace period) and propagate it into the sandbox so the actor can save its
@@ -299,7 +343,7 @@ func do(ctx context.Context) error {
 		TrustBundlePath:      tunnelConfig.TrustBundle,
 		AteletSPIFFEID:       tunnelConfig.BrokerIdentity,
 		Actors:               *maxActors,
-		PodIPs:               register.ParsePodIPs(*podIPs),
+		PodIPs:               workerPodIPs,
 		MemoryReservedBytes:  memoryReservedBytes,
 		SandboxClass:         string(atev1.SandboxClassGvisor),
 		RuntimesFile:         nodepath.WorkerSandboxRuntimesPath(*podUID),
@@ -310,7 +354,7 @@ func do(ctx context.Context) error {
 		ateworkerService.crashReporter = reporter
 	}
 	go func() {
-		err := register.Report(ctx, reportConfig, &ateworkerService.epoch)
+		err := register.Report(ctx, reportConfig, &ateworkerService.epoch, &sandboxRuntimes)
 		if err != nil && ctx.Err() == nil {
 			serverboot.Fatal(ctx, "Failed to register worker", err)
 		}
@@ -335,7 +379,7 @@ const (
 // in the sandbox, so the SIGTERM handler knows which containers to signal and
 // wait on during graceful shutdown. The sandbox runs one workload at a time.
 type workloadSession struct {
-	rcmd       *runsc
+	rcmd       containerRuntime
 	containers []string
 }
 
@@ -345,11 +389,14 @@ type AteWorkerService struct {
 
 	// Serializes lifecycle RPCs per actor.
 	locks *actorlock.Locks
-	// Tracks lifecycle RPCs for shutdown cancellation and draining.
+	// Tracks lifecycle RPCs so shutdown can wait for them.
 	inFlight *actorlock.InFlight
 	// crashReporter reports actors whose sandbox died. Nil if it could not be
 	// set up.
 	crashReporter crashReporter
+	// bootID is the node's boot ID, recorded with each completed checkpoint so
+	// a retry after a reboot does not reuse it.
+	bootID string
 
 	// Guards actors and draining against concurrent stats reads.
 	actorsMu sync.RWMutex
@@ -358,6 +405,8 @@ type AteWorkerService struct {
 	// Actors undergoing network cleanup still count against capacity.
 	draining  int
 	maxActors int
+	// procs resizes GOMAXPROCS. Nil if pid1 didn't cap it.
+	procs *procScaler
 
 	actorLogger *actorlog.ActorLogger
 	tunnel      *atunnel.Tunnel
@@ -387,29 +436,53 @@ type AteWorkerService struct {
 	// micro-VM runtime. nil means the real read.
 	readSandboxCgroup func(dir string) (cgroupstats.Sample, error)
 
+	// terminateDead overrides terminateWorkload for a sandbox that died, when
+	// set. Only tests set it: the real teardown needs the tunnel. nil means
+	// terminateWorkload.
+	terminateDead func(ctx context.Context, actorRef resources.ActorRef, actorUID, runscPath string, actorDirs *ateworkerpb.ActorDirs, containers []*ateworkerpb.Container, sandboxExited bool) error
+
 	// flags holds the watched JSON flag configuration.
-	flags *flagStore
+	flags    *flagStore
+	families actornet.IPFamilies
+
+	// checkpointWrites holds a slot per checkpoint writing its page cache,
+	// which memoryReservedBytes budgets for.
+	checkpointWrites chan struct{}
+	// exitChecks holds a slot per container exit check that runs.
+	exitChecks chan struct{}
+	borrow     *memborrow.Ledger
+
+	// enableCoreTags indicates whether the host kernel supports core tagging.
+	enableCoreTags bool
 }
 
 var _ ateworkerpb.WorkerServer = (*AteWorkerService)(nil)
 
 // NewService creates a new AteWorkerService.
-func NewService(tunnel *atunnel.Tunnel, actorLogger *actorlog.ActorLogger, maxActors int, flags *flagStore) *AteWorkerService {
-	return &AteWorkerService{
-		locks:       actorlock.New(),
-		inFlight:    actorlock.NewInFlight(),
-		actors:      map[string]*hostedActor{},
-		maxActors:   maxActors,
-		tunnel:      tunnel,
-		actorLogger: actorLogger,
-		cgroupRoot:  defaultCgroupRoot,
-		flags:       flags,
+func NewService(tunnel *atunnel.Tunnel, actorLogger *actorlog.ActorLogger, maxActors int, flags *flagStore, bootID string, families actornet.IPFamilies) *AteWorkerService {
+	s := &AteWorkerService{
+		locks:            actorlock.New(),
+		inFlight:         actorlock.NewInFlight(),
+		actors:           map[string]*hostedActor{},
+		maxActors:        maxActors,
+		procs:            newProcScaler(),
+		tunnel:           tunnel,
+		actorLogger:      actorLogger,
+		cgroupRoot:       defaultCgroupRoot,
+		flags:            flags,
+		families:         families,
+		checkpointWrites: make(chan struct{}, checkpointWriteSlots),
+		exitChecks:       make(chan struct{}, containerExitChecks),
+		bootID:           bootID,
+		enableCoreTags:   checkCoreTagsSupported(),
 	}
+	s.borrow = &memborrow.Ledger{Unbooked: s.unbookedMemory}
+	return s
 }
 
 // beginRPC registers before checking the drain flag so shutdown cannot miss it.
-func (s *AteWorkerService) beginRPC(actorUID, name string, cancel context.CancelFunc) (func(), error) {
-	release := s.inFlight.Add(actorUID, name, cancel)
+func (s *AteWorkerService) beginRPC(actorUID, name string) (func(), error) {
+	release := s.inFlight.Add(actorUID, name)
 	if err := s.rejectIfDraining(); err != nil {
 		release()
 		return nil, err
@@ -426,22 +499,10 @@ func (s *AteWorkerService) rejectIfDraining() error {
 	return nil
 }
 
-// cancelStartups cancels all boots and restores, leaving checkpoints running.
-func cancelStartups(ctx context.Context, inFlight *actorlock.InFlight) {
-	for _, actorUID := range inFlight.CancelStartups() {
-		slog.InfoContext(ctx, "Cancelling in-progress workload startup RPC due to graceful shutdown",
-			slog.String("actorUID", actorUID))
-	}
-}
-
 // gracefulShutdown propagates SIGTERM into the sandbox and waits for the application's
 // containers to exit.
 func (s *AteWorkerService) gracefulShutdown(ctx context.Context) {
 	s.shuttingDown.Store(true)
-	// If there is an active run or restore RPC, try to cancel it. This is considered
-	// less disruptive than waiting for it to complete and then immediately sending
-	// a SIGTERM.
-	cancelStartups(ctx, s.inFlight)
 
 	// One deadline covers the whole drain. Waiting for the lock and waiting out
 	// SIGTERM below both run against it, so the two phases split a single grace
@@ -450,7 +511,9 @@ func (s *AteWorkerService) gracefulShutdown(ctx context.Context) {
 	// workloadGracePeriod however the time falls between them.
 	deadline := time.Now().Add(workloadGracePeriod)
 
-	// Let checkpoints finish saving state before stopping containers.
+	// Let in-flight boots, restores and checkpoints finish before stopping
+	// containers. Canceling a boot or restore would crash an actor that has
+	// not served yet.
 	waitCtx, waitCancel := context.WithDeadline(ctx, deadline)
 	defer waitCancel()
 	if !s.inFlight.WaitIdle(waitCtx) {
@@ -475,7 +538,7 @@ func (s *AteWorkerService) gracefulShutdown(ctx context.Context) {
 	for _, session := range sessions {
 		for _, name := range session.containers {
 			wg.Add(1)
-			go func(rcmd *runsc, containerName string) {
+			go func(rcmd containerRuntime, containerName string) {
 				defer wg.Done()
 				if err := killContainer(ctx, rcmd, containerName, deadline); err != nil {
 					slog.WarnContext(ctx, "Failed to kill container during shutdown", slog.String("container", containerName), slog.Any("err", err))
@@ -503,9 +566,7 @@ var containerKillTimeout = 5 * time.Second
 type containerRuntime interface {
 	cmdKill(ctx context.Context, containerName, signal string) error
 	cmdWait(ctx context.Context, containerName string) error
-	cmdState(ctx context.Context, containerName string) error
-	cmdDelete(ctx context.Context, containerName string) error
-	cmdList(ctx context.Context) ([]string, error)
+	cmdDelete(ctx context.Context, containerNames ...string) error
 }
 
 // killContainer stops a container by sending SIGTERM, waiting until deadline, and
@@ -631,17 +692,17 @@ func (s *AteWorkerService) RunWorkload(ctx context.Context, req *ateworkerpb.Run
 		return nil, fmt.Errorf("gave up waiting for the actor's lock: %w", ctx.Err())
 	}
 	defer s.locks.Unlock(req.GetActorUid())
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	release, err := s.beginRPC(req.GetActorUid(), rpcRunWorkload, cancel)
+	release, err := s.beginRPC(req.GetActorUid(), rpcRunWorkload)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
-	if err := resetRunscStateAndPidFileDirs(req.GetActorDirs()); err != nil {
+	// Kill a leftover sentry before resetting its records, so a failed kill
+	// leaves them for TerminateWorkload to delete the sandbox.
+	if err := s.removeStaleSandboxLeaf(ctx, req.GetActorUid()); err != nil {
 		return nil, err
 	}
-	if err := s.removeStaleSandboxLeaf(ctx, req.GetActorUid()); err != nil {
+	if err := resetRunscStateAndPidFileDirs(req.GetActorDirs()); err != nil {
 		return nil, err
 	}
 
@@ -662,7 +723,7 @@ func (s *AteWorkerService) RunWorkload(ctx context.Context, req *ateworkerpb.Run
 		return nil, err
 	}
 	// Publish attribution before boot so stats can include startup usage.
-	hosted, err := s.hostActor(ctx, attribution, req.GetActorDirs())
+	hosted, err := s.hostActor(ctx, attribution, req.GetActivationUid(), req.GetActorDirs(), sizing.FromLimits(req.GetResources().GetLimits()).MemoryBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -674,11 +735,12 @@ func (s *AteWorkerService) RunWorkload(ctx context.Context, req *ateworkerpb.Run
 		durableVolumes: durableVolumeNames(req.GetSpec()),
 		containers:     req.GetSpec().GetContainers(),
 		flags:          s.flags,
+		enableCoreTags: s.enableCoreTags,
 	}
 	var containersToDelete []string
 	defer func() {
 		if retErr != nil {
-			if hosted.oomKilled.Load() {
+			if hosted.memory.Killed() {
 				retErr = fmt.Errorf("killed for exceeding its memory limit: %w", retErr)
 			}
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -686,13 +748,10 @@ func (s *AteWorkerService) RunWorkload(ctx context.Context, req *ateworkerpb.Run
 			if err := s.tunnel.Deactivate(cleanupCtx, workerstats.ActorAttributionFromRequest(req)); err != nil {
 				slog.WarnContext(cleanupCtx, "Failed to deactivate actor networking after Run failure", slog.Any("err", err))
 			}
-			deleteContainers(cleanupCtx, rcmd, containersToDelete, "Run")
-			// Detach any bundle rootfs overlays a partially-completed setup
-			// mounted, mirroring the post-checkpoint cleanup — otherwise they
-			// linger in this namespace until atelet wipes the bundle dirs.
-			// Run before the network cleanup.
-			if err := imagecache.UnmountAllUnder(req.GetActorDirs().GetOciBundleDir()); err != nil {
-				slog.WarnContext(ctx, "Failed to unmount bundle rootfs overlays after Run failure",
+			if err := s.teardownContainers(cleanupCtx, req.GetActorUid(), req.GetActorDirs(), containerNames(req.GetSpec().GetContainers()), func() error {
+				return deleteContainers(cleanupCtx, rcmd, containersToDelete)
+			}); err != nil {
+				slog.WarnContext(cleanupCtx, "Failed to clean up runsc containers after Run failure",
 					"actorUID", req.GetActorUid(), "err", err)
 			}
 			if err := s.unhostActor(cleanupCtx, req.GetActorUid()); err != nil {
@@ -700,6 +759,9 @@ func (s *AteWorkerService) RunWorkload(ctx context.Context, req *ateworkerpb.Run
 			}
 		}
 	}()
+	if err := s.borrow.Wait(ctx); err != nil {
+		return nil, err
+	}
 	// Egress is activated before the sandbox starts, ingress is activated after
 	// the wakeup probe (see tunnel.Tunnel.ActivateEgress).
 	if err := s.tunnel.ActivateEgress(attribution, egress); err != nil {
@@ -728,7 +790,7 @@ func (s *AteWorkerService) RunWorkload(ctx context.Context, req *ateworkerpb.Run
 	// capabilities, so ateworker mounts it, and runsc's gofer resolves the
 	// mount in this pod's mount namespace.
 	for _, ac := range req.GetSpec().GetContainers() {
-		pw, err := s.actorLogger.StartJSONLogPipe(attribution, ac.GetName())
+		pw, err := s.startContainerLogs(hosted, rcmd, ac.GetName())
 		if err != nil {
 			return nil, fmt.Errorf("while starting json log pipe for %q: %w", ac.GetName(), err)
 		}
@@ -781,7 +843,7 @@ func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworke
 	defer s.locks.Unlock(req.GetActorUid())
 
 	if s.lookupActor(req.GetActorUid()) == nil {
-		if resp := ateworker.ReuseCheckpoint(req.GetActorDirs().GetCheckpointDir(), req.GetFidelity()); resp != nil {
+		if resp := ateworker.ReuseCheckpoint(req.GetActorDirs().GetCheckpointDir(), s.bootID, req.GetFidelity()); resp != nil {
 			slog.InfoContext(ctx, "Reusing completed checkpoint from previous attempt", slog.String("actorUID", req.GetActorUid()))
 			return resp, nil
 		}
@@ -789,8 +851,7 @@ func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworke
 
 	ctx, cancel := ateworker.CheckpointContext(ctx)
 	defer cancel()
-	// Not cancelable: a checkpoint is saving the actor's state.
-	defer s.inFlight.Add(req.GetActorUid(), rpcCheckpointWorkload, nil)()
+	defer s.inFlight.Add(req.GetActorUid(), rpcCheckpointWorkload)()
 
 	// Per-phase timing, recorded on the way out so a failed checkpoint still
 	// reports the phases it completed, and the failing step its elapsed time.
@@ -809,7 +870,7 @@ func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworke
 	}
 
 	s.actorLogger.EmitLifecycleLog(ctx, "Actor checkpointing", attribution)
-	// Read before the snapshot: a MEMORY checkpoint stops the sandbox, and its
+	// Read before the snapshot: a checkpoint stops the sandbox, and its
 	// cgroup with it. The final record waits for the teardown.
 	hosted := s.lookupActor(req.GetActorUid())
 	if hosted != nil {
@@ -823,10 +884,11 @@ func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworke
 
 	// Checkpoint only saves state; no sizing is applied, so size is left zero.
 	rcmd := &runsc{
-		path:      req.GetRunscPath(),
-		actorUID:  req.GetActorUid(),
-		actorDirs: req.GetActorDirs(),
-		flags:     s.flags,
+		path:           req.GetRunscPath(),
+		actorUID:       req.GetActorUid(),
+		actorDirs:      req.GetActorDirs(),
+		flags:          s.flags,
+		enableCoreTags: s.enableCoreTags,
 	}
 
 	checkpointPath := req.GetActorDirs().GetCheckpointDir()
@@ -842,6 +904,7 @@ func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworke
 
 	containers := req.GetSpec().GetContainers()
 	durablePaths := durableFSCheckpointPaths(containers)
+	var sandboxExited bool
 
 	// Cleanup the containers after checkpointing. This also unhosts the actor,
 	// before the snapshot listing below can fail.
@@ -849,7 +912,7 @@ func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworke
 	terminate := func() error {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
-		err := s.terminateWorkload(cleanupCtx, attribution.Ref, attribution.UID, req.GetRunscPath(), req.GetActorDirs(), containers)
+		err := s.terminateWorkload(cleanupCtx, attribution.Ref, attribution.UID, req.GetRunscPath(), req.GetActorDirs(), containers, sandboxExited)
 		if err != nil {
 			slog.WarnContext(cleanupCtx, "failed to terminate workload after checkpoint",
 				slog.String("actor", attribution.Ref.String()),
@@ -862,6 +925,20 @@ func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworke
 	}
 
 	fsPaths := slices.Concat(rootfsFSCheckpointPaths(containers), durablePaths)
+	var sandbox *sandboxProcess
+	if hosted != nil {
+		sandbox = hosted.sandbox
+	}
+	if sandbox == nil {
+		// never pinned: fall back to the pidfile, still better than
+		// cleaning up before the sandbox exits
+		var err error
+		if sandbox, err = openSandboxProcess(req.GetActorDirs()); err != nil {
+			slog.WarnContext(ctx, "Cannot watch the sandbox exit after checkpoint", slog.Any("err", err))
+		} else {
+			defer sandbox.Close()
+		}
+	}
 	var checkpointFn func(context.Context) error
 	switch fidelity {
 	case ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_VOLUMES:
@@ -869,20 +946,38 @@ func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworke
 			return nil, fmt.Errorf("no durable-dir volumes found for VOLUMES snapshot")
 		}
 		checkpointFn = func(ctx context.Context) error {
+			// Set before the checkpoint stops the sandbox, as for MEMORY.
+			if hosted != nil {
+				hosted.stopping.Store(true)
+			}
 			err := rcmd.cmdFsCheckpoint(ctx, ocispec.SandboxID, checkpointPath, durablePaths)
-			timing.fsCheckpoint = lap(&tLast)
 			if err != nil {
+				if hosted != nil {
+					hosted.stopping.Store(false)
+				}
+				timing.fsCheckpoint = lap(&tLast)
 				return fmt.Errorf("while checkpointing durable-dir volumes: %w", err)
 			}
+			sandboxExited = waitSandboxExited(ctx, sandbox)
+			timing.fsCheckpoint = lap(&tLast)
 			return nil
 		}
 	case ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS:
 		checkpointFn = func(ctx context.Context) error {
+			// Set before the checkpoint stops the sandbox, as for MEMORY.
+			if hosted != nil {
+				hosted.stopping.Store(true)
+			}
 			err := rcmd.cmdFsCheckpoint(ctx, ocispec.SandboxID, checkpointPath, fsPaths)
-			timing.fsCheckpoint = lap(&tLast)
 			if err != nil {
+				if hosted != nil {
+					hosted.stopping.Store(false)
+				}
+				timing.fsCheckpoint = lap(&tLast)
 				return fmt.Errorf("while checkpointing container filesystems: %w", err)
 			}
+			sandboxExited = waitSandboxExited(ctx, sandbox)
+			timing.fsCheckpoint = lap(&tLast)
 			return nil
 		}
 	case ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY:
@@ -890,20 +985,8 @@ func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworke
 		// rootfs bundle and durable-dir volumes into <checkpointPath>/fs when
 		// present.
 		checkpointFn = func(ctx context.Context) error {
-			var sandbox *sandboxProcess
 			if hosted != nil {
 				hosted.stopping.Store(true)
-				sandbox = hosted.sandbox
-			}
-			if sandbox == nil {
-				// never pinned: fall back to the pidfile, still better than
-				// cleaning up before the sandbox is reaped
-				var err error
-				if sandbox, err = openSandboxProcess(req.GetActorDirs()); err != nil {
-					slog.WarnContext(ctx, "Cannot watch the sandbox exit after checkpoint", slog.Any("err", err))
-				} else {
-					defer sandbox.Close()
-				}
 			}
 			err := rcmd.cmdCheckpoint(ctx, ocispec.SandboxID, checkpointPath, fsPaths)
 			if err != nil {
@@ -915,27 +998,35 @@ func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworke
 				timing.checkpoint = lap(&tLast)
 				return fmt.Errorf("while checkpointing the sandbox: %w", err)
 			}
-			// the checkpoint stops the sandbox, runsc delete fails until it is reaped
-			if sandbox != nil {
-				if err := sandbox.waitGone(sandboxExitTimeout); err != nil {
-					slog.WarnContext(ctx, "Sandbox did not go away after checkpoint", slog.Any("err", err))
-				}
-			}
+			sandboxExited = waitSandboxExited(ctx, sandbox)
 			timing.checkpoint = lap(&tLast)
 			return nil
 		}
 	default:
 		return nil, fmt.Errorf("unsupported snapshot fidelity: %v", fidelity)
 	}
+	if s.checkpointWrites != nil {
+		select {
+		case s.checkpointWrites <- struct{}{}:
+		case <-ctx.Done():
+			return nil, fmt.Errorf("while waiting to checkpoint: %w", ctx.Err())
+		}
+	}
 	// the sentry leaves its sandbox leaf for the checkpoint cgroup
 	var memoryLimit uint64
 	if hosted != nil {
-		memoryLimit = pauseMemoryWatch(hosted)
+		memoryLimit = hosted.memory.Pause()
 	}
-	if err := checkpointIsolated(ctx, s.cgroupRoot, req.GetActorUid(), req.GetActorDirs(), checkpointFn, terminate); err != nil {
-		if hosted != nil && memoryLimit != 0 {
-			resumeMemoryWatch(hosted, memoryLimit)
+	cacheHigh, borrowed := s.checkpointCacheLimit(hosted, req.GetActorUid())
+	err = checkpointIsolated(ctx, s.cgroupRoot, req.GetActorUid(), cacheHigh, req.GetActorDirs(), checkpointFn, terminate)
+	if s.checkpointWrites != nil {
+		<-s.checkpointWrites
+	}
+	if err != nil {
+		if hosted != nil {
+			hosted.memory.Resume(memoryLimit)
 		}
+		s.borrow.Return(borrowed)
 		return nil, err
 	}
 
@@ -944,17 +1035,39 @@ func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworke
 	// rather than a hardcoded list.
 	snapshotFiles, err := listSnapshotFiles(checkpointPath)
 	if err != nil {
+		s.borrow.Return(borrowed)
 		return nil, fmt.Errorf("while listing checkpoint files: %w", err)
+	}
+	// the borrowed page cache is returned once it is clean, and reclaimable
+	written := make([]string, len(snapshotFiles))
+	for i, f := range snapshotFiles {
+		written[i] = filepath.Join(checkpointPath, f)
+	}
+	if err := snapshotcache.StartWriteback(written, s.checkpointFlush(cacheHigh, borrowed), func() { s.borrow.Return(borrowed) }); err != nil {
+		s.borrow.Return(borrowed)
+		slog.WarnContext(ctx, "Failed to start checkpoint writeback", slog.String("actorUID", req.GetActorUid()), slog.Any("err", err))
 	}
 	durableFiles := durableSnapshotFiles(snapshotFiles)
 
 	s.actorLogger.EmitLifecycleLog(ctx, "Actor checkpointed", attribution)
 
 	resp := &ateworkerpb.CheckpointWorkloadResponse{SnapshotFiles: snapshotFiles, DataSnapshotFiles: durableFiles}
-	if err := ateworker.RecordCheckpoint(checkpointPath, fidelity, resp); err != nil {
+	if err := ateworker.RecordCheckpoint(checkpointPath, s.bootID, fidelity, resp); err != nil {
 		slog.WarnContext(ctx, "Failed to record checkpoint completion marker", slog.String("actorUID", req.GetActorUid()), slog.Any("err", err))
 	}
 	return resp, nil
+}
+
+// waitSandboxExited reports whether the checkpointed sandbox has exited.
+func waitSandboxExited(ctx context.Context, sandbox *sandboxProcess) bool {
+	if sandbox == nil {
+		return false
+	}
+	if err := sandbox.waitExited(ctx, sandboxExitTimeout); err != nil {
+		slog.WarnContext(ctx, "Sandbox did not exit after checkpoint", slog.Any("err", err))
+		return false
+	}
+	return true
 }
 
 // listSnapshotFiles returns the (relative) names of regular files directly under
@@ -1004,42 +1117,11 @@ func cleanupContainers(ctx context.Context, rcmd containerRuntime, containers []
 	}
 	names = append(names, ocispec.SandboxID)
 
-	// Check state of all containers to mimic containerd.
-	// Without this, `runsc delete` occasionally throws an error.
-	present := make([]string, 0, len(names))
-	for _, name := range names {
-		if err := rcmd.cmdState(ctx, name); err != nil {
-			err = fmt.Errorf("while checking state of %q container: %w", name, err)
-			gone, listErr := isContainerAlreadyGone(ctx, rcmd, name)
-			if listErr != nil {
-				return errors.Join(err, listErr)
-			}
-			if gone {
-				slog.InfoContext(ctx, "runsc container already destroyed, skipping its cleanup", slog.String("container", name))
-				continue
-			}
-			return err
-		}
-		present = append(present, name)
-	}
-
-	for _, name := range present {
-		if err := rcmd.cmdDelete(ctx, name); err != nil {
-			return fmt.Errorf("while deleting %q container: %w", name, err)
-		}
+	if err := rcmd.cmdDelete(ctx, names...); err != nil {
+		return fmt.Errorf("while deleting containers %q: %w", names, err)
 	}
 
 	return nil
-}
-
-// isContainerAlreadyGone reports whether runsc no longer has a record of the
-// container.
-func isContainerAlreadyGone(ctx context.Context, rcmd containerRuntime, name string) (bool, error) {
-	ids, err := rcmd.cmdList(ctx)
-	if err != nil {
-		return false, err
-	}
-	return !slices.Contains(ids, name), nil
 }
 
 func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb.RestoreWorkloadRequest) (resp *ateworkerpb.RestoreWorkloadResponse, retErr error) {
@@ -1062,8 +1144,6 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 		return nil, fmt.Errorf("gave up waiting for the actor's lock: %w", ctx.Err())
 	}
 	defer s.locks.Unlock(req.GetActorUid())
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 
 	// Per-phase timing, recorded on the way out so a failed restore still
 	// reports the phases it completed, and the failing step its elapsed time.
@@ -1081,15 +1161,16 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 		slog.LogAttrs(ctx, slog.LevelInfo, "Restore timing breakdown", attrs...)
 	}()
 
-	release, err := s.beginRPC(req.GetActorUid(), rpcRestoreWorkload, cancel)
+	release, err := s.beginRPC(req.GetActorUid(), rpcRestoreWorkload)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
-	if err := resetRunscStateAndPidFileDirs(req.GetActorDirs()); err != nil {
+	// Same order as RunWorkload.
+	if err := s.removeStaleSandboxLeaf(ctx, req.GetActorUid()); err != nil {
 		return nil, err
 	}
-	if err := s.removeStaleSandboxLeaf(ctx, req.GetActorUid()); err != nil {
+	if err := resetRunscStateAndPidFileDirs(req.GetActorDirs()); err != nil {
 		return nil, err
 	}
 
@@ -1112,7 +1193,7 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 	if err != nil {
 		return nil, err
 	}
-	hosted, err := s.hostActor(ctx, attribution, req.GetActorDirs())
+	hosted, err := s.hostActor(ctx, attribution, req.GetActivationUid(), req.GetActorDirs(), sizing.FromLimits(req.GetResources().GetLimits()).MemoryBytes)
 	timing.netSetup = lap(&tLast)
 	if err != nil {
 		return nil, err
@@ -1125,11 +1206,12 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 		durableVolumes: durableVolumeNames(req.GetSpec()),
 		containers:     req.GetSpec().GetContainers(),
 		flags:          s.flags,
+		enableCoreTags: s.enableCoreTags,
 	}
 	var containersToDelete []string
 	defer func() {
 		if retErr != nil {
-			if hosted.oomKilled.Load() {
+			if hosted.memory.Killed() {
 				retErr = fmt.Errorf("killed for exceeding its memory limit: %w", retErr)
 			}
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -1137,10 +1219,10 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 			if err := s.tunnel.Deactivate(cleanupCtx, attribution); err != nil {
 				slog.WarnContext(cleanupCtx, "Failed to deactivate actor networking after Restore failure", slog.Any("err", err))
 			}
-			deleteContainers(cleanupCtx, rcmd, containersToDelete, "Restore")
-			// Same overlay detach as the Run-failure path above.
-			if err := imagecache.UnmountAllUnder(req.GetActorDirs().GetOciBundleDir()); err != nil {
-				slog.WarnContext(ctx, "Failed to unmount bundle rootfs overlays after Restore failure",
+			if err := s.teardownContainers(cleanupCtx, req.GetActorUid(), req.GetActorDirs(), containerNames(containers), func() error {
+				return deleteContainers(cleanupCtx, rcmd, containersToDelete)
+			}); err != nil {
+				slog.WarnContext(cleanupCtx, "Failed to clean up runsc containers after Restore failure",
 					"actorUID", req.GetActorUid(), "err", err)
 			}
 			if err := s.unhostActor(cleanupCtx, req.GetActorUid()); err != nil {
@@ -1148,6 +1230,9 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 			}
 		}
 	}()
+	if err := s.borrow.Wait(ctx); err != nil {
+		return nil, err
+	}
 	err = s.tunnel.ActivateEgress(attribution, egress)
 	timing.activate = lap(&tLast)
 	if err != nil {
@@ -1202,7 +1287,7 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 	// every line is tagged with the originating container (ate.actor.container.name).
 	// app_create includes starting that pipe.
 	for _, ac := range containers {
-		pw, err := s.actorLogger.StartJSONLogPipe(attribution, ac.GetName())
+		pw, err := s.startContainerLogs(hosted, rcmd, ac.GetName())
 		timing.appCreate += lap(&tLast)
 		if err != nil {
 			return nil, fmt.Errorf("while starting json log pipe for %q: %w", ac.GetName(), err)
@@ -1284,12 +1369,9 @@ func (s *AteWorkerService) TerminateWorkload(ctx context.Context, req *ateworker
 
 	attribution := workerstats.ActorAttributionFromRequest(req)
 
-	hosted := s.lookupActor(attribution.UID)
-	if hosted != nil {
-		s.readFinal(ctx, hosted)
-	}
-	err := s.terminateWorkload(ctx, attribution.Ref, attribution.UID, req.GetRunscPath(), req.GetActorDirs(), req.GetSpec().GetContainers())
-	s.recordFinalIfEnded(ctx, hosted)
+	err := s.endActivation(ctx, s.lookupActor(attribution.UID), s.readFinal, func() error {
+		return s.terminateWorkload(ctx, attribution.Ref, attribution.UID, req.GetRunscPath(), req.GetActorDirs(), req.GetSpec().GetContainers(), false)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to terminate workload: %w", err)
 	}
@@ -1299,7 +1381,7 @@ func (s *AteWorkerService) TerminateWorkload(ctx context.Context, req *ateworker
 	return &ateworkerpb.TerminateWorkloadResponse{}, nil
 }
 
-func (s *AteWorkerService) terminateWorkload(ctx context.Context, actorRef resources.ActorRef, actorUID, runscPath string, actorDirs *ateworkerpb.ActorDirs, containers []*ateworkerpb.Container) error {
+func (s *AteWorkerService) terminateWorkload(ctx context.Context, actorRef resources.ActorRef, actorUID, runscPath string, actorDirs *ateworkerpb.ActorDirs, containers []*ateworkerpb.Container, sandboxExited bool) error {
 	if hosted := s.lookupActor(actorUID); hosted != nil {
 		hosted.stopping.Store(true)
 	}
@@ -1309,38 +1391,21 @@ func (s *AteWorkerService) terminateWorkload(ctx context.Context, actorRef resou
 	}
 
 	rcmd := &runsc{
-		path:      runscPath,
-		actorUID:  actorUID,
-		actorDirs: actorDirs,
-		flags:     s.flags,
+		path:           runscPath,
+		actorUID:       actorUID,
+		actorDirs:      actorDirs,
+		flags:          s.flags,
+		enableCoreTags: s.enableCoreTags,
 	}
 
 	// Detached from the caller: a deadline mid-`runsc delete` would leave the
 	// container without its record and the actor unrecoverable.
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	// Stop the containers before deleting them, to avoid leaving a live container
-	// with no bundle on disk. Best-effort: if they are already stopped, the
-	// delete succeeds anyway.
-	stopContainers(cleanupCtx, rcmd, containers)
-	// Keep this as best-effort cleanup: atelet resets the bundle and checkpoint
-	// directories after uploading the snapshot.
-	if err := cleanupContainers(cleanupCtx, rcmd, containers); err != nil {
+	if err := s.teardownContainers(cleanupCtx, actorUID, actorDirs, containerNames(containers), func() error {
+		return terminateContainers(cleanupCtx, rcmd, containers, sandboxExited)
+	}); err != nil {
 		errs = append(errs, fmt.Errorf("while cleaning up runsc containers: %w", err))
-	}
-
-	// The actor may resume on another worker, so this one may never see another
-	// Run or Restore for it. Reset files here to close the loop.
-	if err := resetRunscStateAndPidFileDirs(actorDirs); err != nil {
-		errs = append(errs, fmt.Errorf("while resetting runsc state and pid file dirs: %w", err))
-	}
-
-	// Detach the overlay rootfs mounts before atelet wipes the bundle dirs
-	// (deleting a bundle out from under a live mount in this namespace would
-	// leave the mount orphaned until the pod restarts). Best-effort, same as
-	// the container cleanup above.
-	if err := imagecache.UnmountAllUnder(actorDirs.GetOciBundleDir()); err != nil {
-		errs = append(errs, fmt.Errorf("while unmounting bundle rootfs overlays: %w", err))
 	}
 
 	if err := s.unhostActor(ctx, actorUID); err != nil {
@@ -1350,11 +1415,73 @@ func (s *AteWorkerService) terminateWorkload(ctx context.Context, actorRef resou
 	return errors.Join(errs...)
 }
 
-func deleteContainers(ctx context.Context, rcmd *runsc, containers []string, operation string) {
+func terminateContainers(ctx context.Context, rcmd containerRuntime, containers []*ateworkerpb.Container, sandboxExited bool) error {
+	// Stop any live containers before their bundles can be removed.
+	if !sandboxExited {
+		stopContainers(ctx, rcmd, containers)
+	}
+	return cleanupContainers(ctx, rcmd, containers)
+}
+
+// deleteContainers deletes the given runsc containers, last first, and
+// returns every failure.
+func deleteContainers(ctx context.Context, rcmd containerRuntime, containers []string) error {
+	var errs []error
 	for _, container := range slices.Backward(containers) {
 		if err := rcmd.cmdDelete(ctx, container); err != nil {
-			slog.WarnContext(ctx, "Failed to delete runsc container after failure",
-				"operation", operation, "container", container, "err", err)
+			errs = append(errs, fmt.Errorf("while deleting %q container: %w", container, err))
 		}
 	}
+	return errors.Join(errs...)
+}
+
+// teardownContainers deletes the actor's runsc containers with del. If that
+// fails, it kills the sandbox instead. It then releases the containers,
+// unless the kill failed too: the sentry may still run, so runsc's records
+// and the overlays stay for a retried TerminateWorkload to delete it.
+func (s *AteWorkerService) teardownContainers(ctx context.Context, actorUID string, actorDirs *ateworkerpb.ActorDirs, containers []string, del func() error) error {
+	if err := del(); err != nil {
+		slog.WarnContext(ctx, "Failed to delete runsc containers, killing the sandbox",
+			slog.String("actorUID", actorUID), slog.Any("err", err))
+		if killErr := s.killSandbox(ctx, actorUID, containers); killErr != nil {
+			return errors.Join(err, killErr)
+		}
+	}
+	return releaseContainers(actorDirs)
+}
+
+// killSandbox kills the sentry and removes the cgroup leaves of the sandbox
+// and of the application containers, which runsc delete would have removed.
+func (s *AteWorkerService) killSandbox(ctx context.Context, actorUID string, containers []string) error {
+	// A hung delete can use up ctx, and the kills still need to run.
+	ctx = context.WithoutCancel(ctx)
+	// During a checkpoint the sentry sits in the checkpoint cgroup.
+	// checkpointIsolated removes that cgroup once it is empty.
+	ckptCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var errs []error
+	if err := cgroup.KillLeafUnder(ckptCtx, s.cgroupRoot, actorUID+checkpointCgroupSuffix); err != nil {
+		errs = append(errs, fmt.Errorf("while killing checkpoint cgroup: %w", err))
+	}
+	for _, name := range slices.Concat([]string{sandboxCgroupContainer}, containers) {
+		if err := s.removeContainerLeaf(ctx, actorUID, name); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// releaseContainers resets runsc's state and pid file dirs, since the actor
+// may resume on another worker and this one may never see another Run or
+// Restore for it. It detaches the rootfs overlays, which otherwise stay
+// mounted in this namespace until atelet removes the bundle dir.
+func releaseContainers(actorDirs *ateworkerpb.ActorDirs) error {
+	var errs []error
+	if err := resetRunscStateAndPidFileDirs(actorDirs); err != nil {
+		errs = append(errs, fmt.Errorf("while resetting runsc state and pid file dirs: %w", err))
+	}
+	if err := imagecache.UnmountBundlesUnder(actorDirs.GetOciBundleDir()); err != nil {
+		errs = append(errs, fmt.Errorf("while unmounting bundle rootfs overlays: %w", err))
+	}
+	return errors.Join(errs...)
 }

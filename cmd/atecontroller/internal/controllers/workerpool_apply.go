@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,6 +16,7 @@ package controllers
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -30,7 +31,6 @@ import (
 	"go.ate.dev/substrate/internal/deviceplugin"
 	"go.ate.dev/substrate/internal/installdefaults"
 	"go.ate.dev/substrate/internal/nodepath"
-	"go.ate.dev/substrate/internal/preview"
 	"go.ate.dev/substrate/internal/workercapacity"
 )
 
@@ -93,8 +93,18 @@ type workerOTelSettings struct {
 	MetricsExporter string
 }
 
+// WorkerPprofSettings is the pprof configuration propagated to worker pods.
+// Zero value disables worker pprof.
+type WorkerPprofSettings struct {
+	Enabled       bool
+	MutexFraction int
+	BlockRate     int
+}
+
 // workerPoolLabel names the WorkerPool on each of its worker pods.
 const workerPoolLabel = "ate.dev/worker-pool"
+
+const workerPprofPort = 6060
 
 const (
 	atunnelIdentityVolume       = "atunnel-identity"
@@ -106,9 +116,9 @@ const (
 
 // buildDeploymentApplyConfig constructs the SSA apply configuration for the
 // Deployment managed by a WorkerPool. Only fields owned by this controller
-// are declared here. otel is propagated to the worker container (see
-// workerContainerEnv).
-func buildDeploymentApplyConfig(wp *atev1.WorkerPool, otel workerOTelSettings, systemNamespace, ateletServiceAccount, routerServiceAccount, dnsEgressPolicy string) *appsv1ac.DeploymentApplyConfiguration {
+// are declared here. otel and pprof are propagated to the worker container
+// (see workerContainerEnv).
+func buildDeploymentApplyConfig(wp *atev1.WorkerPool, otel workerOTelSettings, pprof WorkerPprofSettings, systemNamespace, ateletServiceAccount, routerServiceAccount, dnsEgressPolicy string, previewGates []string) *appsv1ac.DeploymentApplyConfiguration {
 	labels := map[string]string{}
 	annotations := map[string]string{}
 	if wp.Spec.Template != nil {
@@ -153,20 +163,9 @@ func buildDeploymentApplyConfig(wp *atev1.WorkerPool, otel workerOTelSettings, s
 		"--dns-egress-policy="+dnsEgressPolicy,
 	)
 
-	// worker gets preview features when the controller has them.
-	enabledGates := func() []string {
-		ret := []string{}
-		for k, v := range preview.AsMap() {
-			if v {
-				ret = append(ret, k)
-			}
-		}
-		// Map order is random; a stable arg avoids needless rollouts.
-		slices.Sort(ret)
-		return ret
-	}
-	previewArg := "--preview=" + strings.Join(enabledGates(), ",")
-	args = append(args, previewArg)
+	// worker gets preview features when the controller has them. Sort the
+	// gates so the arg is stable and avoids needless rollouts.
+	args = append(args, "--preview="+strings.Join(slices.Sorted(slices.Values(previewGates)), ","))
 
 	containerAC := corev1ac.Container().
 		WithName("worker").
@@ -189,7 +188,7 @@ func buildDeploymentApplyConfig(wp *atev1.WorkerPool, otel workerOTelSettings, s
 				WithPath("/readyz").
 				WithPort(intstr.FromString("readyz")))).
 		WithSecurityContext(workerSecurityContext(wp.Spec.DefaultSandboxClass())).
-		WithEnv(workerContainerEnv(otel)...).
+		WithEnv(workerContainerEnv(otel, pprof)...).
 		WithVolumeMounts(
 			corev1ac.VolumeMount().
 				WithName(workerCapacityVolume).
@@ -208,6 +207,12 @@ func buildDeploymentApplyConfig(wp *atev1.WorkerPool, otel workerOTelSettings, s
 				WithMountPath(atunnelEgressTrustMountPath).
 				WithReadOnly(true),
 		)
+	if pprof.Enabled {
+		containerAC.WithPorts(corev1ac.ContainerPort().
+			WithName("pprof").
+			WithContainerPort(workerPprofPort).
+			WithProtocol(corev1.ProtocolTCP))
+	}
 
 	podSpecAC := corev1ac.PodSpec().
 		WithSecurityContext(corev1ac.PodSecurityContext().
@@ -293,7 +298,7 @@ func buildDeploymentApplyConfig(wp *atev1.WorkerPool, otel workerOTelSettings, s
 // exports through atelet's relay whenever atelet has a collector, and adds the
 // OTLP endpoint only when one is configured. Every ref precedes
 // OTEL_RESOURCE_ATTRIBUTES so its $(...) substitutions resolve.
-func workerContainerEnv(otel workerOTelSettings) []*corev1ac.EnvVarApplyConfiguration {
+func workerContainerEnv(otel workerOTelSettings, pprof WorkerPprofSettings) []*corev1ac.EnvVarApplyConfiguration {
 	// The pool pair also labels every usage record. A worker pod runs in its
 	// WorkerPool's namespace.
 	envs := []*corev1ac.EnvVarApplyConfiguration{
@@ -345,6 +350,26 @@ func workerContainerEnv(otel workerOTelSettings) []*corev1ac.EnvVarApplyConfigur
 			WithName("OTEL_METRICS_EXPORTER").
 			WithValue(otel.MetricsExporter))
 	}
+	if pprof.Enabled {
+		envs = append(envs,
+			corev1ac.EnvVar().
+				WithName("ATE_PPROF_LISTEN_ADDR").
+				WithValue(":"+strconv.Itoa(workerPprofPort)),
+			corev1ac.EnvVar().
+				WithName("GRPC_GO_SERVER_GOROUTINE_LABELS").
+				WithValue("grpc.method=true"),
+		)
+		if pprof.MutexFraction > 0 {
+			envs = append(envs, corev1ac.EnvVar().
+				WithName("ATE_PPROF_MUTEX_FRACTION").
+				WithValue(strconv.Itoa(pprof.MutexFraction)))
+		}
+		if pprof.BlockRate > 0 {
+			envs = append(envs, corev1ac.EnvVar().
+				WithName("ATE_PPROF_BLOCK_RATE").
+				WithValue(strconv.Itoa(pprof.BlockRate)))
+		}
+	}
 	return envs
 }
 
@@ -374,33 +399,57 @@ func fieldRefEnv(name, fieldPath string) *corev1ac.EnvVarApplyConfiguration {
 				WithFieldPath(fieldPath)))
 }
 
-// workerGvisorCapabilities is the capability set an unprivileged gVisor worker
-// needs. runsc's gofer maps a full-range identity in a user namespace
-// (SETUID/SETGID/SETPCAP/SETFCAP), the sandbox pivots root and traces the
-// application (SYS_ADMIN/SYS_CHROOT/SYS_PTRACE), actor networking programs the
-// veth and nftables rules (NET_ADMIN/NET_RAW), and the OCI rootfs is unpacked
-// and device nodes created as root over image-owned trees
-// (DAC_OVERRIDE/FOWNER/CHOWN/MKNOD). This replaces the former privileged worker;
-// seccomp stays at the runtime default, but AppArmor must be Unconfined (see
-// workerSecurityContext) since runsc's own mounts trip the default profile.
+// workerGvisorCapabilities is the fixed capability set for gVisor workers.
+// runsc's gofer maps a full-range identity in a user namespace
+// (SETUID/SETGID, plus SETFCAP: since Linux 5.12, writing a uid_map that maps
+// uid 0 needs CAP_SETFCAP over the parent user namespace, and without it the
+// gofer fails with "cannot create gofer process: fork/exec /proc/self/exe:
+// operation not permitted"), worker mounts need SYS_ADMIN, actor networking
+// needs NET_ADMIN/NET_RAW, and rootfs ownership and modes need
+// DAC_OVERRIDE/FOWNER/CHOWN.
+//
+// IPC_LOCK lets runsc create each sandbox's pin ring, a *disabled* io_uring
+// used to parallelize kernel FD release operations with gVisor's own teardown
+// process, making sandbox teardown faster.
+// Without the capability the kernel charges each ring to uid 0, which fails
+// with ENOMEM when that is over RLIMIT_MEMLOCK.
+//
+// The sandbox's user namespace supplies its own SYS_CHROOT (gofer) and
+// SYS_PTRACE (systrap); the outer worker needs neither, nor SETPCAP. That user
+// namespace comes from runsc's modifySpecForDirectfs, which creates an
+// identity-mapped userns only while directfs is on and --network is not host.
+// Both hold with the runsc flags in cmd/ateworker-gvisor/kodata/internal_flags.json;
+// setting --directfs=false or --network=host there moves the gofer and systrap
+// back into the worker's userns, where runsc only logs that it drops the
+// missing capabilities. Since Linux 5.8, creating the 0:0 overlay whiteouts
+// does not require MKNOD.
 var workerGvisorCapabilities = []corev1.Capability{
-	"NET_ADMIN", "SYS_ADMIN", "SYS_CHROOT", "SYS_PTRACE",
-	"SETUID", "SETGID", "SETPCAP", "DAC_OVERRIDE",
-	"FOWNER", "CHOWN", "MKNOD", "NET_RAW", "SETFCAP",
+	"NET_ADMIN", "SYS_ADMIN", "SETUID", "SETGID", "DAC_OVERRIDE",
+	"FOWNER", "CHOWN", "NET_RAW", "SETFCAP", "IPC_LOCK",
 }
 
-// workerMicroVMCapabilities is the capability set an unprivileged micro-VM worker
-// needs: the gVisor set, which covers the same worker-side work, plus FSETID and
-// DAC_READ_SEARCH for virtiofsd. virtiofsd re-applies a fixed set to its
-// sandboxed child, and the kernel refuses to raise a capability the bounding set
-// omits, so without those two it exits with "can't apply the child capabilities"
-// and the VM never gets its virtio-fs device.
+// workerMicroVMCapabilities retains virtiofsd's seven child capabilities
+// (virtiofsdArgs in cmd/ateworker-microvm/internal/kata drops MKNOD with
+// --modcaps=-mknod and turns file handles off so DAC_READ_SEARCH is not
+// requested), plus NET_ADMIN and SYS_ADMIN for worker networking and mounts.
+// FSETID preserves setgid files. MKNOD is not granted: guest containers cannot
+// add MKNOD, the virtio-fs share is mounted nodev, and 0:0 overlay whiteouts
+// have not required CAP_MKNOD since Linux 5.8. Unlike gVisor, this runtime
+// does not need NET_RAW.
+//
+// SETPCAP stays because virtiofsd's serving child drops its bounding set with
+// PR_CAPBSET_DROP, which libcap-ng only issues while CAP_SETPCAP is effective.
+// Without it the child keeps the worker's full bounding set, and a virtiofsd
+// built against unpatched libcap-ng (>= 0.8.1) refuses to start. Granting it
+// adds nothing reachable: the worker's permitted set already equals its
+// bounding set.
 //
 // The hypervisor devices are not capabilities: they come from atelet's device
 // plugin (see maybeApplyMicroVMPodShape).
-var workerMicroVMCapabilities = slices.Concat(workerGvisorCapabilities, []corev1.Capability{
-	"FSETID", "DAC_READ_SEARCH",
-})
+var workerMicroVMCapabilities = []corev1.Capability{
+	"NET_ADMIN", "SYS_ADMIN", "SETUID", "SETGID", "DAC_OVERRIDE",
+	"FOWNER", "CHOWN", "SETFCAP", "FSETID", "SETPCAP",
+}
 
 // workerSecurityContext returns the worker container security context for a sandbox
 // class. Neither class runs privileged; they differ in their capability set.
@@ -418,6 +467,7 @@ func workerSecurityContext(class atev1.SandboxClass) *corev1ac.SecurityContextAp
 		WithRunAsUser(0).
 		WithRunAsGroup(0).
 		WithPrivileged(false).
+		WithAllowPrivilegeEscalation(false).
 		WithAppArmorProfile(corev1ac.AppArmorProfile().
 			WithType(corev1.AppArmorProfileTypeUnconfined))
 
@@ -428,7 +478,7 @@ func workerSecurityContext(class atev1.SandboxClass) *corev1ac.SecurityContextAp
 		// requests from it, so its namespaces are part of the guest-to-host
 		// boundary, while the pod-wide profile mostly confines worker, which we
 		// trust. Both guest-facing processes confine themselves anyway, virtiofsd
-		// with its own seccomp filter and nine capabilities, cloud-hypervisor with
+		// with its own seccomp filter and seven capabilities, cloud-hypervisor with
 		// per-thread filters.
 		return sc.
 			WithCapabilities(corev1ac.Capabilities().
@@ -571,6 +621,9 @@ func applyWorkerPoolPodTemplate(
 	podSpecAC.Tolerations = []corev1ac.TolerationApplyConfiguration{}
 	podSpecAC.WithPriorityClassName("")
 	podSpecAC.WithServiceAccountName(installdefaults.WorkerServiceAccount)
+	// Workers never call the Kubernetes API. Set here, not only on the
+	// ServiceAccount, so a template serviceAccountName can't bring the token back.
+	podSpecAC.WithAutomountServiceAccountToken(false)
 	podSpecAC.WithAffinity(corev1ac.Affinity())
 	resourcesAC := corev1ac.ResourceRequirements()
 	containerAC.WithResources(resourcesAC)

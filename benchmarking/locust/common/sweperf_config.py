@@ -1,4 +1,4 @@
-# Copyright 2026 Google LLC
+# Copyright 2026 The Agent Substrate Authors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -50,5 +50,18 @@ def add_sweperf_arguments(parser: LocustArgumentParser) -> None:
         default=100,
         env_var="LOCUST_SWEPERF_POLL_INTERVAL_MS",
         help="Interval in ms between /status polls while a cycle's job runs (default: 100)",
+        include_in_web_ui=True,
+    )
+    parser.add_argument(
+        "--sweperf-resume-retry-budget",
+        type=float,
+        default=0.0,
+        env_var="LOCUST_SWEPERF_RESUME_RETRY_BUDGET",
+        help=(
+            "Seconds a cycle retries ResumeActor on capacity errors "
+            "(ResourceExhausted or Unavailable) before giving up "
+            "(default: 0, single attempt). Stops when the next backoff would "
+            "pass the budget, up to one backoff (4.4s) early"
+        ),
         include_in_web_ui=True,
     )

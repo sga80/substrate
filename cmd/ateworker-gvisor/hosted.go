@@ -1,6 +1,6 @@
 //go:build linux
 
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -38,7 +37,9 @@ import (
 type hostedActor struct {
 	// Attribution is available during boot.
 	attribution resources.ActorAttribution
-	network     *actornet.SandboxSession
+	// activationUID identifies this run or restore. Immutable after admission.
+	activationUID string
+	network       *actornet.SandboxSession
 	// Set once the containers exist.
 	session *workloadSession
 	// usage is this activation's epoch, CPU baseline, and latest sample.
@@ -55,20 +56,15 @@ type hostedActor struct {
 	// nothing that waits on it later can be fooled by a reused pid. Nil if it
 	// could not be pinned. Set once, under the actor's lock.
 	sandbox *sandboxProcess
-	// memoryLimit is the sandbox leaf's memory.high, or 0 while watchMemory
-	// should leave it alone.
-	memoryLimit atomic.Uint64
-	// oomKilled is set before watchMemory kills the sandbox.
-	oomKilled atomic.Bool
-	// memoryMu is held while watchMemory checks or kills the sandbox, and
-	// guards memoryWatch.
-	memoryMu    sync.Mutex
-	memoryWatch cgroup.MemoryWatch
+	// memoryBytes is the actor's memory limit, what it books on the worker.
+	memoryBytes int64
+	// memory kills the sandbox once it is stuck at its memory.high.
+	memory cgroup.MemoryGuard
 }
 
 // admitActor reserves capacity before network setup. An actor that is already
 // hosted keeps its slot; its old network is returned for the caller to close.
-func (s *AteWorkerService) admitActor(attribution resources.ActorAttribution) (*hostedActor, *actornet.SandboxSession, error) {
+func (s *AteWorkerService) admitActor(attribution resources.ActorAttribution, activationUID string, memoryBytes int64) (*hostedActor, *actornet.SandboxSession, error) {
 	s.actorsMu.Lock()
 	defer s.actorsMu.Unlock()
 	var stale *actornet.SandboxSession
@@ -87,16 +83,18 @@ func (s *AteWorkerService) admitActor(attribution resources.ActorAttribution) (*
 	// The sandbox cgroup is new with every activation, so its counters start
 	// at zero.
 	ctx, cancel := context.WithCancel(context.Background())
-	hosted := &hostedActor{attribution: attribution, usage: workerstats.NewActivation(time.Now(), false), ctx: ctx, cancel: cancel}
+	hosted := &hostedActor{attribution: attribution, activationUID: activationUID, usage: workerstats.NewActivation(time.Now(), false), ctx: ctx, cancel: cancel, memoryBytes: memoryBytes}
 	s.actors[attribution.UID] = hosted
+	s.procs.resize(len(s.actors))
 	return hosted, stale, nil
 }
 
-// hostActor sets up the actor's network, replacing any stale one.
-func (s *AteWorkerService) hostActor(ctx context.Context, attribution resources.ActorAttribution, actorDirs *ateworkerpb.ActorDirs) (*hostedActor, error) {
+// hostActor sets up the actor's network, replacing any stale one. memoryBytes
+// is what the actor books.
+func (s *AteWorkerService) hostActor(ctx context.Context, attribution resources.ActorAttribution, activationUID string, actorDirs *ateworkerpb.ActorDirs, memoryBytes int64) (*hostedActor, error) {
 	uid := attribution.UID
 
-	hosted, stale, err := s.admitActor(attribution)
+	hosted, stale, err := s.admitActor(attribution, activationUID, memoryBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -105,6 +103,7 @@ func (s *AteWorkerService) hostActor(ctx context.Context, attribution resources.
 		hosted.cancel()
 		s.actorsMu.Lock()
 		delete(s.actors, uid)
+		s.procs.resize(len(s.actors))
 		s.actorsMu.Unlock()
 	}
 	if stale != nil {
@@ -119,6 +118,7 @@ func (s *AteWorkerService) hostActor(ctx context.Context, attribution resources.
 		Veth:       true,
 		EgressPort: s.tunnel.EgressPort,
 		DNSPolicy:  s.tunnel.ActorEgressPolicy(attribution),
+		Families:   s.families,
 	}, s.tunnel.Egress, s.tunnel.DNSRelay)
 	if err != nil {
 		evict()
@@ -136,6 +136,7 @@ func (s *AteWorkerService) unhostActor(ctx context.Context, actorUID string) err
 	s.actorsMu.Lock()
 	hosted, ok := s.actors[actorUID]
 	delete(s.actors, actorUID)
+	s.procs.resize(len(s.actors))
 	if ok {
 		// Retain capacity until network cleanup completes.
 		s.draining++

@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -106,4 +106,12 @@ func TagRefFromTag(t *ateapi.Tag) TagRef {
 		Atespace: t.GetMetadata().GetAtespace(),
 		Name:     t.GetMetadata().GetName(),
 	}
+}
+
+// ExternalVolumeRef identifies an ExternalVolume by the (atespace, name).
+type ExternalVolumeRef = ResourceRef[*ateapi.ExternalVolume]
+
+// ExternalVolumeRefFromObjectRef converts an ObjectRef to an ExternalVolumeRef.
+func ExternalVolumeRefFromObjectRef(ref *ateapi.ObjectRef) ExternalVolumeRef {
+	return resourceRefFromObjectRef[*ateapi.ExternalVolume](ref)
 }

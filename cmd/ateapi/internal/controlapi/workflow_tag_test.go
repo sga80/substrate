@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -155,6 +155,34 @@ func TestTagActorSnapshot_ActorRepointedToAnotherTemplate(t *testing.T) {
 	if got, want := tag.GetStatus().GetActorTemplateUid(), builtOn.GetMetadata().GetUid(); got != want {
 		t.Errorf("actor template uid = %q, want the template the snapshot was built under %q (the actor now points at %q)",
 			got, want, repointedTo.GetMetadata().GetUid())
+	}
+}
+
+// TestTagActorSnapshot_LocationOutsideSegmentRules verifies that a tag of a
+// template whose stored location breaks the segment rules fails with
+// FailedPrecondition.
+func TestTagActorSnapshot_LocationOutsideSegmentRules(t *testing.T) {
+	ctx := context.Background()
+	persistence := newTestPersistence(t)
+	template, err := persistence.CreateActorTemplate(ctx, &ateapi.ActorTemplate{
+		Metadata:       &ateapi.ResourceMetadata{Atespace: "team-a", Name: "sub-tmpl"},
+		SnapshotConfig: &ateapi.SnapshotConfig{StorageLocation: "gs://ate-snapshots/a.b/"},
+	})
+	if err != nil {
+		t.Fatalf("CreateActorTemplate: %v", err)
+	}
+	w, objects := newFinalizeWorkflow(persistence)
+	actor, _ := seedTagSource(t, ctx, persistence, objects, template, "actor-1", "manifest.json")
+
+	_, err = w.TagActorSnapshot(ctx, tagToCreate(resources.ActorRefFromActor(actor), "v1"))
+	if code := apierror.Code(err); code != codes.FailedPrecondition {
+		t.Fatalf("TagActorSnapshot error = %v (code %v), want code %v", err, code, codes.FailedPrecondition)
+	}
+	if !strings.Contains(err.Error(), "invalid storage location") {
+		t.Errorf("TagActorSnapshot error = %v, want it to name the invalid storage location", err)
+	}
+	if _, err := persistence.GetTag(ctx, resources.TagRef{Atespace: "team-a", Name: "v1"}); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("GetTag after failed create: err = %v, want ErrNotFound", err)
 	}
 }
 
@@ -316,7 +344,8 @@ func TestTagActorSnapshot_PromotesLocalSnapshot(t *testing.T) {
 		nodeLost bool
 		// nameTaken seeds a tag under the name the create asks for.
 		nameTaken bool
-		// badLocation points the template at an unusable storage location.
+		// badLocation points the template at a storage location with an
+		// atespaces segment.
 		badLocation bool
 		// noTemplateUID records no template the local snapshot was built
 		// under, a broken row.
@@ -354,9 +383,9 @@ func TestTagActorSnapshot_PromotesLocalSnapshot(t *testing.T) {
 			wantCode:  codes.AlreadyExists,
 		},
 		{
-			name:        "the storage location is unusable",
+			name:        "the template's storage location has an atespaces segment",
 			badLocation: true,
-			wantCode:    codes.Internal,
+			wantCode:    codes.FailedPrecondition,
 		},
 		{
 			name:          "the paused snapshot records no template",
@@ -494,7 +523,7 @@ func TestTagActorSnapshot_PromotesLocalSnapshot(t *testing.T) {
 			}
 			if tt.badLocation {
 				_, err := persistence.UpdateActorTemplate(ctx, resources.ActorTemplateRefFromActorTemplate(template), store.PreconditionFrom(template), func(tmpl *ateapi.ActorTemplate) error {
-					tmpl.SnapshotConfig.StorageLocation = "gs://ate-snapshots/team-a/?query"
+					tmpl.SnapshotConfig.StorageLocation = "gs://ate-snapshots/root/atespaces/team-b/actors/cc10"
 					return nil
 				})
 				if err != nil {
@@ -639,7 +668,7 @@ func TestTagActorSnapshot_RecreateAfterCopyFailure(t *testing.T) {
 	}
 
 	// Deleting the tag collects the partial copy and frees the name.
-	if _, err := w.DeleteTag(ctx, tagRef, store.DeletePreconditions{}); err != nil {
+	if _, err := w.DeleteTag(ctx, tagRef, store.Precondition{}); err != nil {
 		t.Fatalf("DeleteTag on the pending tag: %v", err)
 	}
 	if got := objects.Snapshot(t, strandedURI); len(got) != 0 {
@@ -720,7 +749,7 @@ func TestTagActorSnapshot_RecreateAfterRecordFailure(t *testing.T) {
 		t.Errorf("DeleteTag listed %q for a tag that records no snapshot", prefix)
 		return nil
 	}
-	if _, err := w.DeleteTag(ctx, tagRef, store.DeletePreconditions{}); err != nil {
+	if _, err := w.DeleteTag(ctx, tagRef, store.Precondition{}); err != nil {
 		t.Fatalf("DeleteTag on the reserved tag: %v", err)
 	}
 	objects.OnList = nil
@@ -762,7 +791,7 @@ func TestTagActorSnapshot_RacesDelete(t *testing.T) {
 				return
 			}
 			pendingURI = mustReservedTagSnapshotURI(t, reserved).String()
-			_, deleteErr = w.DeleteTag(ctx, tagRef, store.DeletePreconditions{})
+			_, deleteErr = w.DeleteTag(ctx, tagRef, store.Precondition{})
 		})
 		return nil
 	}
@@ -865,7 +894,7 @@ func TestDeleteTag_ReleasesExternalSnapshot(t *testing.T) {
 	// A delete that cannot reach object storage must not drop the row: it is
 	// the only handle left on the snapshot.
 	objects.OnDelete = func(string, string) error { return errObjectStore }
-	if _, err := w.DeleteTag(ctx, tagRef, store.DeletePreconditions{}); !isObjectStoreErr(err) {
+	if _, err := w.DeleteTag(ctx, tagRef, store.Precondition{}); !isObjectStoreErr(err) {
 		t.Fatalf("DeleteTag = %v, want an error wrapping %v", err, errObjectStore)
 	}
 	admitted, err := persistence.GetTag(ctx, tagRef)
@@ -876,7 +905,7 @@ func TestDeleteTag_ReleasesExternalSnapshot(t *testing.T) {
 		t.Fatal("a failed delete left delete_time unset")
 	}
 
-	if _, err := w.DeleteTag(ctx, tagRef, store.DeletePreconditions{}); !isObjectStoreErr(err) {
+	if _, err := w.DeleteTag(ctx, tagRef, store.Precondition{}); !isObjectStoreErr(err) {
 		t.Fatalf("retried DeleteTag = %v, want an error wrapping %v", err, errObjectStore)
 	}
 	retried, err := persistence.GetTag(ctx, tagRef)
@@ -890,7 +919,7 @@ func TestDeleteTag_ReleasesExternalSnapshot(t *testing.T) {
 	// Simulates a retried deletion. Now, the object deletion succeeds,
 	// so we can remove the row from the DB.
 	objects.OnDelete = nil
-	deleted, err := w.DeleteTag(ctx, tagRef, store.DeletePreconditions{})
+	deleted, err := w.DeleteTag(ctx, tagRef, store.Precondition{})
 	if err != nil {
 		t.Fatalf("retried DeleteTag: %v", err)
 	}
@@ -927,18 +956,18 @@ func TestDeleteTag_ReleasesPendingSnapshot(t *testing.T) {
 	mustUpdateActorStatus(t, ctx, persistence, actor, func(s *ateapi.ActorStatus) {
 		s.State = ateapi.ActorState_ACTOR_STATE_DELETING
 	})
-	if _, err := persistence.DeleteActor(ctx, resources.ActorRefFromActor(actor), store.DeletePreconditions{}); err != nil {
+	if _, err := persistence.DeleteActor(ctx, resources.ActorRefFromActor(actor), store.Precondition{}); err != nil {
 		t.Fatalf("DeleteActor: %v", err)
 	}
 	objects.OnDelete = func(string, string) error { return errObjectStore }
-	if _, err := w.DeleteTag(ctx, tagRef, store.DeletePreconditions{}); !isObjectStoreErr(err) {
+	if _, err := w.DeleteTag(ctx, tagRef, store.Precondition{}); !isObjectStoreErr(err) {
 		t.Fatalf("DeleteTag = %v, want an error wrapping %v", err, errObjectStore)
 	}
 	if _, err := persistence.GetTag(ctx, tagRef); err != nil {
 		t.Fatalf("GetTag after failed cleanup: %v", err)
 	}
 	objects.OnDelete = nil
-	if _, err := w.DeleteTag(ctx, tagRef, store.DeletePreconditions{}); err != nil {
+	if _, err := w.DeleteTag(ctx, tagRef, store.Precondition{}); err != nil {
 		t.Fatalf("DeleteTag: %v", err)
 	}
 	if got := objects.Snapshot(t, uri); len(got) != 0 {
@@ -959,7 +988,7 @@ func TestDeleteTag_NotFound(t *testing.T) {
 	storetest.MustCreateAtespace(t, ctx, persistence, testAtespace)
 	w, _ := newFinalizeWorkflow(persistence)
 
-	_, err := w.DeleteTag(ctx, resources.TagRef{Atespace: testAtespace, Name: "missing"}, store.DeletePreconditions{})
+	_, err := w.DeleteTag(ctx, resources.TagRef{Atespace: testAtespace, Name: "missing"}, store.Precondition{})
 	if code := apierror.Code(err); code != codes.NotFound {
 		t.Errorf("DeleteTag = %v (code %v), want code NotFound", err, code)
 	}
@@ -992,7 +1021,7 @@ func TestDeleteTag_Preconditions(t *testing.T) {
 	}
 	uid, version := observed.GetMetadata().GetUid(), observed.GetMetadata().GetVersion()
 
-	for name, precondition := range map[string]store.DeletePreconditions{
+	for name, precondition := range map[string]store.Precondition{
 		"stale version": {UID: uid, Version: version + 1},
 		"foreign uid":   {UID: "0f0e0d0c-0b0a-4908-8706-050403020100", Version: version},
 	} {
@@ -1007,7 +1036,7 @@ func TestDeleteTag_Preconditions(t *testing.T) {
 		t.Fatalf("GetTag after the rejected deletes: %v", err)
 	}
 
-	if _, err := w.DeleteTag(ctx, tagRef, store.DeletePreconditions{UID: uid, Version: version}); err != nil {
+	if _, err := w.DeleteTag(ctx, tagRef, store.Precondition{UID: uid, Version: version}); err != nil {
 		t.Fatalf("DeleteTag with matching guards: %v", err)
 	}
 	if got := objects.Snapshot(t, uri); len(got) != 0 {

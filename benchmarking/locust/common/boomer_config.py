@@ -1,4 +1,4 @@
-# Copyright 2026 Google LLC
+# Copyright 2026 The Agent Substrate Authors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -24,7 +24,7 @@ Flag registration lives in the modules that own each flag:
   * --mem-target / --mem-churn / --mem-read → common.memload_config.add_memload_arguments
   * --cpu-cores / --cpu-duty-cycle  → common.cpuload_config.add_cpuload_arguments
   * --max-pings-per-wake            → common.ping_config.add_ping_arguments
-  * --target-rps                    → common.rate_config.add_rate_arguments
+  * --target-rps / --burst-size     → common.rate_config.add_rate_arguments
 
 This module ties them together so boomer-Go workers can pick up the values
 the operator set in the web UI form:
@@ -75,16 +75,19 @@ _FLAGS = {
     "--sweperf-total-steps": int,
     "--sweperf-num-cycles": int,
     "--sweperf-poll-interval-ms": int,
+    "--sweperf-resume-retry-budget": float,
     "--agentsession-script": str,
     "--agentsession-script-file": str,
     "--agentsession-think-scale": float,
     "--agentsession-snapshot-steps": str,
     "--agentsession-phase-in": float,
     "--agentsession-resume-retry-budget": float,
+    "--agentsession-awake": int,
     "--total-actors": int,
     "--spawn-concurrency": int,
     "--actor-deadline": float,
     "--target-rps": float,
+    "--burst-size": int,
 }
 
 

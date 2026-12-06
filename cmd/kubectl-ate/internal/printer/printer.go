@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -383,6 +383,44 @@ func PrintTagTo(out io.Writer, tag *ateapi.Tag, format string) error {
 	}
 	// table has no singular/plural distinction, so reuse the list renderer.
 	return PrintTagsTo(out, []*ateapi.Tag{tag}, format)
+}
+
+// PrintExternalVolumesTo prints external volumes to the provided writer.
+func PrintExternalVolumesTo(out io.Writer, volumes []*ateapi.ExternalVolume, format string) error {
+	slices.SortFunc(volumes, func(a, b *ateapi.ExternalVolume) int {
+		if c := cmp.Compare(a.GetMetadata().GetAtespace(), b.GetMetadata().GetAtespace()); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.GetMetadata().GetName(), b.GetMetadata().GetName())
+	})
+	switch format {
+	case "json", "yaml":
+		return printProto(out, &ateapi.ListExternalVolumesResponse{ExternalVolumes: volumes}, format)
+	case "table":
+		w := tabwriter.NewWriter(out, 0, 0, 3, ' ', 0)
+		fmt.Fprintln(w, "ATESPACE\tNAME\tDRIVER\tVOLUME ID\tAGE")
+		for _, volume := range volumes {
+			driver, volumeID := "<none>", "<none>"
+			if csi := volume.GetStatus().GetCsi(); csi != nil {
+				driver, volumeID = csi.GetDriverName(), csi.GetVolumeId()
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n",
+				volume.GetMetadata().GetAtespace(), volume.GetMetadata().GetName(),
+				driver, volumeID,
+				formatAge(volume.GetMetadata().GetCreateTime()))
+		}
+		return w.Flush()
+	default:
+		return fmt.Errorf("unsupported format %q", format)
+	}
+}
+
+// PrintExternalVolumeTo prints a single external volume to the provided writer.
+func PrintExternalVolumeTo(out io.Writer, volume *ateapi.ExternalVolume, format string) error {
+	if format == "json" || format == "yaml" {
+		return printProto(out, volume, format)
+	}
+	return PrintExternalVolumesTo(out, []*ateapi.ExternalVolume{volume}, format)
 }
 
 func sortAtespaces(atespaces []*ateapi.Atespace) {

@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -200,6 +200,29 @@ func TestDrainOnShutdownDataplaneFailureContinues(t *testing.T) {
 	}
 	if !stopper.gracefulCalled.Load() {
 		t.Error("ext_proc drain skipped after dataplane drain failure")
+	}
+}
+
+// An abandoned sequence drains nothing, even once ctx ends.
+func TestDrainOnShutdownAbandoned(t *testing.T) {
+	stopper := newFakeStopper()
+	readiness := &serverboot.Readiness{}
+	abandon := make(chan struct{})
+	var drained atomic.Bool
+	ctx, cancel := context.WithCancel(context.Background())
+	done := drainOnShutdown(ctx, drainParams{
+		readiness: readiness,
+		dataplane: drainFunc(func(context.Context) error { drained.Store(true); return nil }),
+		extproc:   stopper,
+		timeout:   time.Second,
+		stopRest:  func() {},
+		abandon:   abandon,
+	})
+	close(abandon)
+	<-done
+	cancel()
+	if drained.Load() || stopper.gracefulCalled.Load() || !readiness.Ready() {
+		t.Errorf("abandoned drain ran: dataplane drained %v, ext_proc stopped %v, ready %v", drained.Load(), stopper.gracefulCalled.Load(), readiness.Ready())
 	}
 }
 

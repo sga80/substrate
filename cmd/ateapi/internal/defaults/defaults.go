@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -32,12 +32,20 @@ func Apply(m proto.Message) {
 		applyAccessPolicyDefaults(v)
 	case *ateapi.Actor:
 		applyActorDefaults(v)
+	case *ateapi.ActorAssignment:
+		// ActorAssignments are server managed and don't support defaults.
 	case *ateapi.ActorTemplate:
 		applyActorTemplateDefaults(v)
 	case *ateapi.Atespace:
 		applyAtespaceDefaults(v)
+	case *ateapi.CsiDriver:
+		applyCSIDriverDefaults(v)
 	case *ateapi.EgressPolicy:
 		applyEgressPolicyDefaults(v)
+	case *ateapi.ExternalVolume:
+		applyExternalVolumeDefaults(v)
+	case *ateapi.ExternalVolumeClass:
+		applyExternalVolumeClassDefaults(v)
 	case *ateapi.Tag:
 		applyTagDefaults(v)
 	case *ateapi.Worker:
@@ -99,6 +107,8 @@ func applyActorDefaults(*ateapi.Actor) {}
 
 func applyAtespaceDefaults(*ateapi.Atespace) {}
 
+func applyCSIDriverDefaults(*ateapi.CsiDriver) {}
+
 func applyEgressPolicyDefaults(p *ateapi.EgressPolicy) {
 	applyEgressRuleDefaults(p.GetRules())
 }
@@ -116,6 +126,10 @@ func applyEgressRuleDefaults(rules []*ateapi.EgressRule) {
 		}
 	}
 }
+
+func applyExternalVolumeDefaults(*ateapi.ExternalVolume) {}
+
+func applyExternalVolumeClassDefaults(*ateapi.ExternalVolumeClass) {}
 
 func applyTagDefaults(*ateapi.Tag) {}
 

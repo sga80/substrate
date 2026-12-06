@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,10 +15,12 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -513,5 +515,202 @@ func TestRestoreFetchRetriesOnNextProbe(t *testing.T) {
 			t.Fatal("healthz did not answer 200 after the origin allowed the fetch")
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func doStat(t *testing.T, path string) statResponse {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/stat?"+url.Values{"path": {path}}.Encode(), nil)
+	rec := httptest.NewRecorder()
+	stat(rec, req)
+	var resp statResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decoding /stat response %q: %v", rec.Body.String(), err)
+	}
+	return resp
+}
+
+// The imagefs e2e suite asserts on /stat's owner and mode, so this pins both
+// against files whose owner and mode the test sets itself.
+func TestStatReportsOwnerAndMode(t *testing.T) {
+	dir := t.TempDir()
+	priv := filepath.Join(dir, "private")
+	if err := os.Mkdir(priv, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Mkdir's mode is clipped by the umask; set it exactly.
+	if err := os.Chmod(priv, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink("private", link); err != nil {
+		t.Fatal(err)
+	}
+
+	got := doStat(t, priv)
+	want := statResponse{Path: priv, UID: uint32(os.Getuid()), GID: got.GID, Mode: "drwx------"}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("/stat %s mismatch (-want +got):\n%s", priv, diff)
+	}
+
+	// The symlink itself, not its target.
+	if got := doStat(t, link); !strings.HasPrefix(got.Mode, "L") || got.Error != "" {
+		t.Errorf("/stat %s = %+v, want the symlink's own mode", link, got)
+	}
+
+	if got := doStat(t, filepath.Join(dir, "missing")); got.Error == "" {
+		t.Errorf("/stat of a missing path reported no error: %+v", got)
+	}
+}
+
+// The security e2e suite gives each actor content of its own through
+// /writefile's content parameter, and other suites rely on the fixed default.
+func TestWritefileContent(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		name  string
+		query url.Values
+		want  string
+	}{
+		{name: "default", query: url.Values{}, want: "written by probe"},
+		{name: "given", query: url.Values{"content": {"written by ns/actor-a"}}, want: "written by ns/actor-a"},
+		{name: "empty", query: url.Values{"content": {""}}, want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(dir, tc.name)
+			tc.query.Set("path", path)
+			rec := httptest.NewRecorder()
+			writefile(rec, httptest.NewRequest(http.MethodGet, "/writefile?"+tc.query.Encode(), nil))
+			var resp map[string]string
+			if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+				t.Fatalf("decoding /writefile response: %v", err)
+			}
+			if resp["ok"] != "true" || resp["error"] != "" {
+				t.Fatalf("/writefile = %v, want ok", resp)
+			}
+			got, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tc.want {
+				t.Errorf("/writefile wrote %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// The imagefs e2e suite asserts on /stdin, so these cases pin what readStdin
+// reports for each kind of stdin.
+func TestReadStdin(t *testing.T) {
+	devNull, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { devNull.Close() })
+	closedPipe, closedWriter, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedWriter.Close()
+	t.Cleanup(func() { closedPipe.Close() })
+	openPipe, openWriter, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Closing the pipe at the end unblocks the read that readStdin leaves behind.
+	t.Cleanup(func() {
+		openPipe.Close()
+		openWriter.Close()
+	})
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	tests := []struct {
+		name  string
+		ctx   context.Context
+		stdin io.Reader
+		want  stdinResponse
+	}{{
+		name:  "dev null",
+		ctx:   context.Background(),
+		stdin: devNull,
+		want:  stdinResponse{EOF: true},
+	}, {
+		name:  "pipe with its write end closed",
+		ctx:   context.Background(),
+		stdin: closedPipe,
+		want:  stdinResponse{EOF: true},
+	}, {
+		name:  "pipe with its write end open",
+		ctx:   canceled,
+		stdin: openPipe,
+		want:  stdinResponse{Error: "reading stdin: context canceled"},
+	}}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := readStdin(tt.ctx, tt.stdin); got != tt.want {
+				t.Errorf("readStdin() = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestNetInfo(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/netinfo", nil)
+	rec := httptest.NewRecorder()
+	netinfo(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	var resp netInfoResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decoding netinfo response: %v", err)
+	}
+	if resp.Error != "" {
+		t.Fatalf("netinfo error: %s", resp.Error)
+	}
+	if len(resp.Interfaces) == 0 {
+		t.Fatal("netinfo returned 0 interfaces")
+	}
+}
+
+func TestServeFilesystemWhiteout(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "copyright")
+	if err := os.WriteFile(target, []byte("shipped"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var deleted atomic.Bool
+	call := func(method string, state *atomic.Bool) filesystemResponse {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		serveFilesystem(rec, httptest.NewRequest(method, "/filesystem", nil), nil, target, state)
+		var resp filesystemResponse
+		if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+			t.Fatalf("decoding /filesystem response: %v", err)
+		}
+		return resp
+	}
+
+	if got := call(http.MethodPost, &deleted); got.Error != "" || !slices.Equal(got.DeletedFiles, []string{target}) {
+		t.Fatalf("POST /filesystem = %+v, want %q in DeletedFiles", got, target)
+	}
+	// A retried POST in the same process is idempotent once the file has been deleted.
+	if got := call(http.MethodPost, &deleted); got.Error != "" || !slices.Equal(got.DeletedFiles, []string{target}) {
+		t.Fatalf("retried POST /filesystem = %+v, want %q in DeletedFiles", got, target)
+	}
+	if got := call(http.MethodGet, &deleted); got.Error != "" || !slices.Equal(got.DeletedFiles, []string{target}) {
+		t.Fatalf("GET /filesystem after delete = %+v, want %q in DeletedFiles", got, target)
+	}
+	// If the file was missing before the first POST, POST fails rather than passing vacuously.
+	if got := call(http.MethodPost, new(atomic.Bool)); got.Error == "" || len(got.DeletedFiles) != 0 {
+		t.Fatalf("POST /filesystem on missing file = %+v, want error", got)
+	}
+	// If the file reappears after restore, GET fails.
+	if err := os.WriteFile(target, []byte("resurrected"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := call(http.MethodGet, &deleted); got.Error == "" || len(got.DeletedFiles) != 0 {
+		t.Fatalf("GET /filesystem with resurrected file = %+v, want error", got)
 	}
 }

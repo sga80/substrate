@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -25,6 +25,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -50,6 +51,11 @@ const (
 	// the podcertificate controller's API rate limits to match.
 	ClusterSizeSize0  = "size0"
 	ClusterSizeSize10 = "size10"
+
+	// Pprof profiling modes for ATE_INSTALL_PPROF (--pprof).
+	PprofOff        = "off"
+	PprofOn         = "on"
+	PprofContention = "contention"
 )
 
 // DefaultRolloutTimeout is the default wait timeout for workload rollouts.
@@ -121,6 +127,14 @@ type Config struct {
 	// owner on global:root (ATE_API_AUTHZ_BOOTSTRAP_OWNERS).
 	APIAuthzBootstrapOwners string
 
+	// EgressGatewayExtraSPIFFEIDs hold ate-api-server's egress_gateway role
+	// next to atenet-egress (ATE_EGRESS_GATEWAY_EXTRA_SPIFFE_IDS).
+	EgressGatewayExtraSPIFFEIDs []string
+
+	// DefaultEgressGatewayAddress is ate-api-server's
+	// --default-egress-gateway-address.
+	DefaultEgressGatewayAddress string
+
 	// ActorJWTAlgorithm is the signing algorithm of the key in a new actor JWT
 	// pool (ACTOR_JWT_ALGORITHM): ES256 or RS256.
 	ActorJWTAlgorithm string
@@ -129,14 +143,18 @@ type Config struct {
 	// defaults to the in-cluster URL of the install's ate-idp-server Service.
 	ActorJWTIssuer string
 
-	// BucketName is the snapshot bucket demos are templated with.
+	// BucketName is the object-storage bucket (BUCKET_NAME) used for staging
+	// microVM assets and passed to benchmark scripts. The kind profile also
+	// derives SnapshotLocation from it.
 	BucketName string
 
 	// SnapshotLocation is ate-api-server's --snapshot-location
 	// (SNAPSHOT_LOCATION): the cluster-wide object-storage URI actor snapshots
 	// are stored under. Required unless the PerTemplateSnapshotLocation
 	// preview gate is enabled, which also lets a
-	// template's snapshotConfig.storageLocation override it.
+	// template's snapshotConfig.storageLocation override it. The demos and
+	// benchmarks, and so e2e runs, need it even with the gate, since they do
+	// not set storageLocation.
 	SnapshotLocation string
 
 	// TransferGSAName is the name of the Google service account snapshot
@@ -155,9 +173,19 @@ type Config struct {
 	// Images selects where container images come from. Its zero value builds
 	// them from source with ko, which is what a developer install does.
 	Images images.Source
+	// HasInstallRecord reports whether --config names an ate-setup record.
+	HasInstallRecord bool
+	// FailedInstallRecord reports whether that record came from a failed run.
+	FailedInstallRecord bool
+	// RecordedSubstrateVersion is the release stored in that record.
+	RecordedSubstrateVersion string
 
 	// Router selects the atenet router dataplane.
 	Router string
+	// NoAtenetRouter and NoAtenetEgress leave that built-in gateway out of the
+	// install (ATE_INSTALL_NO_ATENET_ROUTER, ATE_INSTALL_NO_ATENET_EGRESS).
+	NoAtenetRouter bool
+	NoAtenetEgress bool
 	// The read/write and owner connections can use different login identities.
 	// With one configured connection, both pools use it. Both empty selects
 	// bundled PostgreSQL.
@@ -221,6 +249,10 @@ type Config struct {
 	// data plane applies (ATE_INSTALL_E2E_TUNING).
 	E2ETuning bool
 
+	// Pprof selects the opt-in Go pprof kustomize components (ATE_INSTALL_PPROF):
+	// off, on, or contention. Never enable it on a cluster that serves real actors.
+	Pprof string
+
 	// IngressAllowedSPIFFEIDs are the SPIFFE IDs the ingress router lets
 	// reach actors over its TLS listeners (ATE_INGRESS_ALLOWED_SPIFFE_IDS).
 	// Empty means no client may reach actors through the router.
@@ -229,8 +261,13 @@ type Config struct {
 	// AdditionalEgressExtprocService is the optional NS/SVC:PORT external processor filter.
 	AdditionalEgressExtprocService string
 
+	// EgressUpstreamCABundle is the ConfigMap key in ate-system that replaces
+	// the roots the Envoy egress gateway trusts when it opens TLS to an
+	// origin. The zero value keeps the roots in the gateway image.
+	EgressUpstreamCABundle EgressUpstreamCABundle
+
 	// CredentialProviderJSON is the --credential-provider value; see
-	// CredentialProvider for its schema.
+	// CredentialProviders for its schema.
 	CredentialProviderJSON string
 
 	// AnthropicAPIKey is required only by the claude-code-multiplex demo.
@@ -283,8 +320,8 @@ func (c *Config) Resolved() *Resolved {
 }
 
 // TransferServiceAccount is the email of the snapshot transfer service
-// account, built from TransferGSAName and ProjectID as tools/setup-gcp builds
-// it. It is empty when either is.
+// account, built from TransferGSAName and ProjectID the same way substrate-gke's
+// tools/setup-gcp builds it. It is empty when either is.
 func (c *Config) TransferServiceAccount() string {
 	if c.TransferGSAName == "" || c.ProjectID == "" {
 		return ""
@@ -350,6 +387,28 @@ type CloudSQLConfig struct {
 	// IPType selects which instance address the proxy dials: one of the
 	// CloudSQLIPType constants. Empty defaults to private.
 	IPType string
+}
+
+// EgressUpstreamCABundle names a ConfigMap key that holds a PEM bundle.
+type EgressUpstreamCABundle struct {
+	ConfigMap string
+	Key       string
+}
+
+// defaultEgressUpstreamCABundleKey is the key read when the setting names
+// only a ConfigMap.
+const defaultEgressUpstreamCABundleKey = "ca.crt"
+
+// parseEgressUpstreamCABundle splits the setting's NAME or NAME/KEY value.
+func parseEgressUpstreamCABundle(raw string) EgressUpstreamCABundle {
+	if raw == "" {
+		return EgressUpstreamCABundle{}
+	}
+	name, key, found := strings.Cut(raw, "/")
+	if !found {
+		key = defaultEgressUpstreamCABundleKey
+	}
+	return EgressUpstreamCABundle{ConfigMap: name, Key: key}
 }
 
 // extprocServiceForm and extprocServicePort describe the accepted value, for
@@ -429,10 +488,9 @@ func (c *Config) Path(parts ...string) string {
 	return filepath.Join(append([]string{c.Root}, parts...)...)
 }
 
-// kindUnsetVars are the GKE-specific variables the shell kind installer unset
-// before delegating, so that a developer who had already sourced
-// .ate-dev-env.sh into their shell did not end up pointing a local install at a
-// cloud project.
+// kindUnsetVars are the GKE-specific variables a Kind install drops, so that a
+// developer who has already sourced .ate-dev-env.sh into their shell does not
+// point a local install at a cloud project.
 var kindUnsetVars = []string{
 	"GCE_REGION", "CLUSTER_LOCATION", "NETWORK", "SUBNETWORK",
 	"MEMORYSTORE_INSTANCE", "PROJECT_ID",
@@ -514,12 +572,23 @@ func (c *Config) ScriptEnv() []string {
 	if c.E2ETuning {
 		merged["ATE_INSTALL_E2E_TUNING"] = "true"
 	}
+	delete(merged, "ATE_INSTALL_PPROF")
+	if c.Pprof != "" && c.Pprof != PprofOff {
+		merged["ATE_INSTALL_PPROF"] = c.Pprof
+	}
 	delete(merged, "ATE_INGRESS_ALLOWED_SPIFFE_IDS")
 	if len(c.IngressAllowedSPIFFEIDs) > 0 {
 		merged["ATE_INGRESS_ALLOWED_SPIFFE_IDS"] = strings.Join(c.IngressAllowedSPIFFEIDs, ",")
 	}
+	delete(merged, "ATE_EGRESS_GATEWAY_EXTRA_SPIFFE_IDS")
+	if len(c.EgressGatewayExtraSPIFFEIDs) > 0 {
+		merged["ATE_EGRESS_GATEWAY_EXTRA_SPIFFE_IDS"] = strings.Join(c.EgressGatewayExtraSPIFFEIDs, ",")
+	}
 	if c.AdditionalEgressExtprocService != "" {
 		merged["ATE_ADDITIONAL_EGRESS_EXTPROC_SERVICE"] = c.AdditionalEgressExtprocService
+	}
+	if b := c.EgressUpstreamCABundle; b.ConfigMap != "" {
+		merged["ATE_EGRESS_UPSTREAM_CA_BUNDLE_CONFIGMAP"] = b.ConfigMap + "/" + b.Key
 	}
 	if c.CredentialProviderJSON != "" {
 		merged["ATE_CREDENTIAL_PROVIDER"] = c.CredentialProviderJSON
@@ -564,13 +633,18 @@ const (
 	K8sCredentialProviderAddress = "k8s-credential-provider." + installdefaults.SystemNamespace + ".svc:50051"
 )
 
+// atenetEgressAddress is the atenet-egress Service in
+// manifests/ate-install/atenet-egress.yaml.
+const atenetEgressAddress = "atenet-egress." + installdefaults.SystemNamespace + ".svc:443"
+
 // credentialProviderKey is the setting the provider JSON arrives on.
 const credentialProviderKey = "atenet.egress.credentialProvider"
 
 // credentialProviderUsage lists the accepted --credential-provider values.
 const credentialProviderUsage = `{"name":"k8s.io"} for the bundled Kubernetes Secrets provider, ` +
 	`{"enabled":false} to turn egress credential injection off, ` +
-	`or {"name":"<provider>","address":"<host>:<port>"} for a provider you deploy`
+	`or {"name":"<provider>","address":"<host>:<port>"} for a provider you deploy; ` +
+	`a JSON array of provider objects selects several`
 
 // credentialProviderSpec is the schema of the --credential-provider JSON.
 type credentialProviderSpec struct {
@@ -596,6 +670,11 @@ func (p CredentialProvider) Enabled() bool { return p.Name != "" }
 // Kubernetes reports whether the provider is the bundled one.
 func (p CredentialProvider) Kubernetes() bool { return p.Name == K8sCredentialProviderName }
 
+// HasKubernetesProvider reports whether providers include the bundled one.
+func HasKubernetesProvider(providers []CredentialProvider) bool {
+	return slices.ContainsFunc(providers, CredentialProvider.Kubernetes)
+}
+
 // ServerName is the SAN the gateway expects on the provider's serving
 // certificate: the address without its port.
 func (p CredentialProvider) ServerName() string {
@@ -605,19 +684,10 @@ func (p CredentialProvider) ServerName() string {
 	return p.Address
 }
 
-// CredentialProvider parses --credential-provider, a JSON object that either
+// credentialProvider parses a --credential-provider JSON object that either
 // turns injection off with enabled false or names a provider and its address.
-// Only the bundled provider has a default address. A missing value is reported here rather than in validate
-// because only the deploys that render the egress gateway need it.
-func (c *Config) CredentialProvider() (CredentialProvider, error) {
-	raw := c.CredentialProviderJSON
-	if raw == "" {
-		// Every channel is named, not just the flag: a provider set in the
-		// configuration document is the documented way to do it, and a reader
-		// told only about the flag goes looking in the wrong place.
-		return CredentialProvider{}, fmt.Errorf("a credential provider is required; set one of %s: %s",
-			channelsFor(credentialProviderKey), credentialProviderUsage)
-	}
+// Only the bundled provider has a default address.
+func credentialProvider(raw string) (CredentialProvider, error) {
 	invalid := func(format string, args ...any) (CredentialProvider, error) {
 		return CredentialProvider{}, fmt.Errorf("invalid --credential-provider '%s': %s", raw, fmt.Sprintf(format, args...))
 	}
@@ -654,4 +724,66 @@ func (c *Config) CredentialProvider() (CredentialProvider, error) {
 		return invalid("address must be host:port, got %q", spec.Address)
 	}
 	return CredentialProvider{Name: spec.Name, Address: spec.Address}, nil
+}
+
+// CredentialProviders parses --credential-provider, which is one of:
+//
+//	{"name":"k8s.io"}                                       one provider
+//	[{"name":"k8s.io"},{"name":"<name>","address":"<addr>"}]  several providers
+//	{"enabled":false}                                       none: injection off
+//
+// credentialProvider checks each provider object. A missing value is reported
+// here rather than in validate because only the deploys that render the egress
+// gateway need it.
+func (c *Config) CredentialProviders() ([]CredentialProvider, error) {
+	raw := c.CredentialProviderJSON
+	if raw == "" {
+		return nil, fmt.Errorf("a credential provider is required; set one of %s: %s",
+			channelsFor(credentialProviderKey), credentialProviderUsage)
+	}
+	invalid := func(format string, args ...any) ([]CredentialProvider, error) {
+		return nil, fmt.Errorf("invalid --credential-provider '%s': %s", raw, fmt.Sprintf(format, args...))
+	}
+	var value any
+	if err := json.Unmarshal([]byte(raw), &value); err != nil {
+		return invalid("%v; want %s", err, credentialProviderUsage)
+	}
+	var elems []any
+	switch v := value.(type) {
+	case map[string]any:
+		p, err := credentialProvider(raw)
+		if err != nil || !p.Enabled() {
+			return nil, err
+		}
+		return []CredentialProvider{p}, nil
+	case []any:
+		elems = v
+	default:
+		return invalid("want a JSON object or an array of them: %s", credentialProviderUsage)
+	}
+	if len(elems) == 0 {
+		return invalid(`the array names no provider; {"enabled":false} turns injection off`)
+	}
+	var providers []CredentialProvider
+	for _, elem := range elems {
+		if _, ok := elem.(map[string]any); !ok {
+			return invalid("array entries must be JSON objects; want %s", credentialProviderUsage)
+		}
+		obj, err := json.Marshal(elem)
+		if err != nil {
+			return invalid("%v", err)
+		}
+		p, err := credentialProvider(string(obj))
+		if err != nil {
+			return nil, err
+		}
+		if !p.Enabled() {
+			return invalid("enabled false is not allowed in an array")
+		}
+		if slices.ContainsFunc(providers, func(q CredentialProvider) bool { return q.Name == p.Name }) {
+			return invalid("provider name %q repeats", p.Name)
+		}
+		providers = append(providers, p)
+	}
+	return providers, nil
 }

@@ -22,22 +22,15 @@ setup in [Running the microVM runtime locally](microvm-local.md).
 ```bash
 ./hack/create-kind-cluster.sh
 kubectl config use-context kind-kind
-ATE_CREDENTIAL_PROVIDER='{"name":"k8s.io"}' ./hack/install-ate-kind.sh --deploy-ate-system
-```
-
-For microVM, install its assets before deploying the fixture:
-
-```bash
-NO_DEV_ENV=true ATE_INSTALL_KIND=true KUBECTL_CONTEXT=kind-kind \
-  ./hack/install-microvm-deps.sh --install
+ATE_CREDENTIAL_PROVIDER='{"name":"k8s.io"}' go run ./cmd/ate-setup --kind deploy ate-system
 ```
 
 Deploy both egress ActorTemplates and add local-origin trust to the current
 gateway:
 
 ```bash
-ATE_CREDENTIAL_PROVIDER='{"name":"k8s.io"}' ./hack/install-ate-kind.sh --deploy-demo-egress
-ATE_CREDENTIAL_PROVIDER='{"name":"k8s.io"}' ./hack/install-ate-kind.sh --deploy-demo-egress-microvm
+ATE_CREDENTIAL_PROVIDER='{"name":"k8s.io"}' go run ./cmd/ate-setup --kind deploy demo egress
+ATE_CREDENTIAL_PROVIDER='{"name":"k8s.io"}' go run ./cmd/ate-setup --kind deploy demo egress-microvm
 ./hack/setup-e2e-egress-tls-kind.sh
 ```
 
@@ -61,8 +54,9 @@ E2E_SANDBOX_CLASS=microvm hack/run-e2e-kind.sh ./internal/e2e/suites/networking 
 ```
 
 The HTTPS protocol test checks a verified HTTP/1.1 request to a local TLS
-origin on port 8443. The WebSocket tests check that both `ws` and `wss`
-upgrades are denied with HTTP 403 before the origin receives any messages.
+origin on port 8443. The WebSocket tests open `ws` and `wss` connections to a
+local echo origin and check the echoes. On the agentgateway dataplane they
+check that the handshake is refused with HTTP 403 instead.
 The delayed-restore test issues a fresh origin certificate after the Actor is
 suspended, then checks that the restored microVM can complete the TLS request.
 

@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -99,6 +99,43 @@ func TestLoadFlagsFileOutranksEnvironment(t *testing.T) {
 	}
 }
 
+func TestLoadFlagsCarriesInstallRecordMetadata(t *testing.T) {
+	loadEnv(t)
+	for _, test := range []struct {
+		name, metadata, version string
+		failed                  bool
+	}{
+		{name: "success", metadata: "outcome: succeeded\n  substrateVersion: v1.2.3\n", version: "v1.2.3"},
+		{name: "failure before environment", metadata: "outcome: failed\n", failed: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "install.yaml")
+			body := "apiVersion: " + FileAPIVersion + "\nkind: " + FileKind + "\n" +
+				"cluster:\n  " + test.metadata
+			if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			fs, err := optionsFlagSet(Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadFlags(fs, LoadOptions{ConfigPath: path})
+			if err != nil {
+				t.Fatalf("LoadFlags() error = %v", err)
+			}
+			if !cfg.HasInstallRecord {
+				t.Error("HasInstallRecord = false, want true")
+			}
+			if cfg.FailedInstallRecord != test.failed {
+				t.Errorf("FailedInstallRecord = %v, want %v", cfg.FailedInstallRecord, test.failed)
+			}
+			if got := cfg.RecordedSubstrateVersion; got != test.version {
+				t.Errorf("RecordedSubstrateVersion = %q, want %q", got, test.version)
+			}
+		})
+	}
+}
+
 // A validation failure names the channel the offending value came from.
 func TestLoadFlagsErrorsNameTheSupplyingChannel(t *testing.T) {
 	loadEnv(t)
@@ -128,9 +165,8 @@ func TestLoadFlagsRejectsBadConfigPath(t *testing.T) {
 	}
 }
 
-// The file channel must cross hack/install-ate.sh, which forwards only a fixed
-// set of flags but passes the whole environment through. ATE_CONFIG is how it
-// gets there without a shim change.
+// ATE_CONFIG names the document when --config is absent, and the flag
+// outranks it.
 func TestConfigPathFromEnvironment(t *testing.T) {
 	loadEnv(t)
 	path := filepath.Join(t.TempDir(), "install.yaml")
@@ -191,9 +227,8 @@ func TestConfigPathFromEnvironment(t *testing.T) {
 	})
 }
 
-// A relative path means different files from different working directories,
-// and the shell installer changes to the repository root. The error names the
-// absolute path so that is visible rather than silent.
+// A relative path means different files from different working directories.
+// The error names the absolute path so that is visible rather than silent.
 func TestMissingConfigErrorNamesAbsolutePath(t *testing.T) {
 	loadEnv(t)
 	t.Setenv(ConfigPathEnv, "no-such-config.yaml")

@@ -1,6 +1,6 @@
 //go:build linux
 
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,7 +19,10 @@ package snapshotcache
 import (
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -196,4 +199,349 @@ func TestEvictFiles(t *testing.T) {
 			t.Errorf("EvictFiles() = true after inode replacement, want false")
 		}
 	})
+}
+
+func TestStartWriteback(t *testing.T) {
+	dir := t.TempDir()
+	if isTmpfs(t, dir) {
+		t.Skip("TMPDIR is on tmpfs, which never writes pages back")
+	}
+	p := filepath.Join(dir, "memory-ranges")
+	if err := os.WriteFile(p, make([]byte, 8<<20), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	if err := StartWriteback([]string{p}, nil, func() { close(done) }); err != nil {
+		t.Fatalf("StartWriteback: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Minute):
+		t.Fatal("done never ran")
+	}
+}
+
+type fakePageCache struct {
+	noCachestat bool
+	clean       atomic.Bool
+	written     atomic.Bool
+	writeOuts   atomic.Int32
+	onWriteOut  func()
+}
+
+func (c *fakePageCache) cachestat(*os.File) (unix.Cachestat_t, error) {
+	if c.noCachestat {
+		return unix.Cachestat_t{}, unix.ENOSYS
+	}
+	if c.clean.Load() {
+		return unix.Cachestat_t{Cache: 16}, nil
+	}
+	return unix.Cachestat_t{Cache: 16, Dirty: 16}, nil
+}
+
+func (c *fakePageCache) startWriteOut(*os.File, int64, int64) error {
+	c.writeOuts.Add(1)
+	if c.onWriteOut != nil {
+		c.onWriteOut()
+	}
+	return nil
+}
+
+func (c *fakePageCache) writeOut(*os.File) error {
+	c.written.Store(true)
+	return nil
+}
+
+func startFakeWriteback(t *testing.T, pc pageCache) (string, <-chan struct{}) {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "memory-ranges")
+	if err := os.WriteFile(p, make([]byte, 4<<10), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	if err := startWriteback(pc, []time.Duration{time.Millisecond}, []string{p}, nil, func() { close(done) }); err != nil {
+		t.Fatalf("startWriteback: %v", err)
+	}
+	return p, done
+}
+
+func TestStartWritebackWaitsForDirtyPages(t *testing.T) {
+	pc := &fakePageCache{}
+	_, done := startFakeWriteback(t, pc)
+	select {
+	case <-done:
+		t.Fatal("done ran while the file was still dirty")
+	case <-time.After(100 * time.Millisecond):
+	}
+	pc.clean.Store(true)
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("done never ran once the file was clean")
+	}
+}
+
+func TestStartWritebackKeepsStartingWriteOutWhileDirty(t *testing.T) {
+	pc := &fakePageCache{}
+	_, done := startFakeWriteback(t, pc)
+	deadline := time.Now().Add(10 * time.Second)
+	for pc.writeOuts.Load() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("write-out started %d times while the file stayed dirty, want it again on a later pass", pc.writeOuts.Load())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	pc.clean.Store(true)
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("done never ran once the file was clean")
+	}
+}
+
+func TestStartWritebackDropsUnlinkedDirtyFile(t *testing.T) {
+	pc := &fakePageCache{}
+	p, done := startFakeWriteback(t, pc)
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("done never ran for an unlinked file that stays dirty")
+	}
+}
+
+func TestStartWritebackFlushesOnlyWhenAsked(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "memory-ranges")
+	if err := os.WriteFile(p, make([]byte, 4<<10), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	pc := &fakePageCache{onWriteOut: sync.OnceFunc(func() { close(started) })}
+	var tight atomic.Bool
+	// Pause each poll pass until the test tells it to proceed.
+	passes, proceed, stop := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	flush := func() (bool, <-chan struct{}) {
+		select {
+		case passes <- struct{}{}:
+		case <-stop:
+			return true, nil
+		}
+		select {
+		case <-proceed:
+		case <-stop:
+			return true, nil
+		}
+		return tight.Load(), nil
+	}
+	done := make(chan struct{})
+	if err := startWriteback(pc, []time.Duration{time.Millisecond}, []string{p}, flush, func() { close(done) }); err != nil {
+		t.Fatalf("startWriteback: %v", err)
+	}
+	t.Cleanup(func() {
+		pc.clean.Store(true)
+		close(stop)
+		<-done
+	})
+	receive(t, passes, "no first pass")
+	proceed <- struct{}{}
+	// Once pass 2 starts, pass 1 has finished polling without flushing.
+	receive(t, passes, "no second pass")
+	if got := pc.writeOuts.Load(); got != 0 {
+		t.Fatalf("write-out started %d times before flush returned true, want 0", got)
+	}
+	tight.Store(true)
+	proceed <- struct{}{}
+	receive(t, started, "write-out didn't start once flush returned true")
+	pc.clean.Store(true)
+	receive(t, done, "done never ran once the file was clean")
+}
+
+func TestStartWritebackFinishesWithoutFlushing(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		clear func(t *testing.T, path string, pc *fakePageCache)
+	}{
+		{
+			name: "unlinked",
+			clear: func(t *testing.T, path string, _ *fakePageCache) {
+				t.Helper()
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "cleaned by kernel",
+			clear: func(_ *testing.T, _ string, pc *fakePageCache) {
+				pc.clean.Store(true)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "memory-ranges")
+			if err := os.WriteFile(p, make([]byte, 4<<10), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			pc := &fakePageCache{}
+			recheck := make(chan struct{})
+			parked := make(chan struct{}, 1)
+			var calls atomic.Int32
+			flush := func() (bool, <-chan struct{}) {
+				switch calls.Add(1) {
+				case 1:
+					return false, recheck
+				case 2:
+					// Pass 1 has now polled the dirty file without flushing.
+					parked <- struct{}{}
+					return false, recheck
+				default:
+					return false, nil
+				}
+			}
+			done := make(chan struct{})
+			if err := startWriteback(pc, []time.Duration{0, time.Hour}, []string{p}, flush, func() { close(done) }); err != nil {
+				t.Fatalf("startWriteback: %v", err)
+			}
+			t.Cleanup(func() {
+				pc.clean.Store(true)
+				select {
+				case <-recheck:
+				default:
+					close(recheck)
+				}
+			})
+			receive(t, parked, "flush never reached second pass")
+			if got := pc.writeOuts.Load(); got != 0 {
+				t.Fatalf("write-out started %d times while dirty and flush=false, want 0", got)
+			}
+			tc.clear(t, p, pc)
+			close(recheck)
+			receive(t, done, "done never ran while flush stayed false")
+			if got := pc.writeOuts.Load(); got != 0 {
+				t.Errorf("write-out started %d times while flush stayed false, want 0", got)
+			}
+		})
+	}
+}
+
+func TestStartWritebackAsksAgainOnRecheck(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "memory-ranges")
+	if err := os.WriteFile(p, make([]byte, 4<<10), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Mark clean on the first write-out so the write-out loop must sleep once
+	// before seeing clean pages. Using {0, 1h} verifies both that recheck wakes
+	// the 1h deferred sleep and that write-out resets to delays[0] (0).
+	pc := &fakePageCache{}
+	pc.onWriteOut = func() { pc.clean.Store(true) }
+	recheck := make(chan struct{})
+	parked := make(chan struct{}, 1)
+	woken := make(chan struct{}, 1)
+	var calls atomic.Int32
+	flush := func() (bool, <-chan struct{}) {
+		switch calls.Add(1) {
+		case 1:
+			return false, recheck
+		case 2:
+			parked <- struct{}{}
+			return false, recheck
+		default:
+			woken <- struct{}{}
+			return true, nil
+		}
+	}
+	done := make(chan struct{})
+	if err := startWriteback(pc, []time.Duration{0, time.Hour}, []string{p}, flush, func() { close(done) }); err != nil {
+		t.Fatalf("startWriteback: %v", err)
+	}
+	t.Cleanup(func() {
+		pc.clean.Store(true)
+		select {
+		case <-recheck:
+		default:
+			close(recheck)
+		}
+	})
+	receive(t, parked, "flush never backed off to the long poll interval")
+	close(recheck)
+	receive(t, woken, "flush not asked again once recheck was closed")
+	receive(t, done, "done never ran")
+	if got := pc.writeOuts.Load(); got != 1 {
+		t.Errorf("write-out started %d times, want 1", got)
+	}
+}
+
+func receive(t *testing.T, ch <-chan struct{}, msg string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(10 * time.Second):
+		t.Fatal(msg)
+	}
+}
+
+func TestStartWritebackStopsWriteOutOnUnlink(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "memory-ranges")
+	if err := os.WriteFile(p, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(p, 3*writeOutChunk); err != nil {
+		t.Fatal(err)
+	}
+	pc := &fakePageCache{onWriteOut: func() { _ = os.Remove(p) }}
+	done := make(chan struct{})
+	if err := startWriteback(pc, []time.Duration{time.Millisecond}, []string{p}, nil, func() { close(done) }); err != nil {
+		t.Fatalf("startWriteback: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("done never ran for a file unlinked during write-out")
+	}
+	if got := pc.writeOuts.Load(); got != 1 {
+		t.Errorf("%d write-out chunks started, want 1 before the file was unlinked", got)
+	}
+}
+
+func TestStartWritebackStartsWriteOutRightAway(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "memory-ranges")
+	if err := os.WriteFile(p, make([]byte, 4<<10), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pc := &fakePageCache{}
+	t.Cleanup(func() { pc.clean.Store(true) })
+	if err := startWriteback(pc, []time.Duration{30 * time.Second}, []string{p}, nil, nil); err != nil {
+		t.Fatalf("startWriteback: %v", err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for pc.writeOuts.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("write-out never started")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestStartWritebackWithoutCachestat(t *testing.T) {
+	pc := &fakePageCache{noCachestat: true}
+	_, done := startFakeWriteback(t, pc)
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("done never ran")
+	}
+	if !pc.written.Load() {
+		t.Error("done ran without waiting for write-out")
+	}
+}
+
+func isTmpfs(t *testing.T, dir string) bool {
+	t.Helper()
+	var fs unix.Statfs_t
+	if err := unix.Statfs(dir, &fs); err != nil {
+		return false
+	}
+	return fs.Type == unix.TMPFS_MAGIC
 }

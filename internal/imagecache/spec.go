@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -31,6 +31,25 @@ func ImageVolumeMountPath(bundlePath, volumeName string) string {
 	return filepath.Join(bundlePath, "volumes", volumeName)
 }
 
+// validateImageVolumeName rejects any volume name that would not land under
+// the bundle's volumes/ directory as a directory of its own.
+//
+// The worker composes a mount point by joining the name onto that directory
+// and then creates, unmounts and mounts over the result, as root. A name
+// carrying a separator or a ".." element would place those operations
+// somewhere else on the host, and "." or an empty name would place them on
+// volumes/ itself, over the mount points of every other volume in the bundle.
+//
+// API validation already constrains the name to a DNS label, so this is the
+// second line: the worker reads the name back from the bundle's
+// rootfs-overlay.json rather than from the request it was validated in.
+func validateImageVolumeName(name string) error {
+	if name == "." || !filepath.IsLocal(name) || filepath.Base(name) != name {
+		return fmt.Errorf("image volume name %q is not a single path element", name)
+	}
+	return nil
+}
+
 // OverlaySpecFileName is the file atelet writes into each container bundle
 // describing how to compose the bundle's rootfs from cached layers. Its
 // absence means the bundle's rootfs is a plain directory (e.g. one prepared by
@@ -58,7 +77,7 @@ type OverlaySpec struct {
 	// ExtraDirs are absolute in-rootfs directories the consumer creates after
 	// mounting (they land in the actor's private upper): bind-mount targets
 	// that must exist for the runtime to attach them, e.g. the actor identity
-	// mount.
+	// mount, and the process's working directory.
 	ExtraDirs []string `json:"extraDirs,omitempty"`
 	// ImageVolumes are read-only image contents to expose beside the rootfs,
 	// one per image-typed volume the container mounts. The consumer composes

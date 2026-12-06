@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -36,6 +36,7 @@ func TestGetScopeBeforeConnecting(t *testing.T) {
 		{"actors", getActorsCmd, &getActorAtespaceFlag, &getActorAllAtespacesFlag},
 		{"actor templates", getActorTemplatesCmd, &getActorTemplateAtespaceFlag, &getActorTemplateAllAtespacesFlag},
 		{"tags", getTagsCmd, &getTagAtespaceFlag, &getTagAllAtespacesFlag},
+		{"external volumes", getExternalVolumesCmd, &getExternalVolumeAtespaceFlag, &getExternalVolumeAllAtespacesFlag},
 	} {
 		t.Run(resource.name, func(t *testing.T) {
 			previousAtespace, previousAll := *resource.atespace, *resource.all

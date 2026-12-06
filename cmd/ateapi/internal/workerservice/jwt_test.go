@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,7 +19,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"log/slog"
 	"strings"
 	"testing"
@@ -30,6 +29,7 @@ import (
 	"go.ate.dev/substrate/internal/actoridjwt"
 	"go.ate.dev/substrate/internal/apierror"
 	"go.ate.dev/substrate/internal/localjwtauthority"
+	"go.ate.dev/substrate/internal/preview"
 	"google.golang.org/grpc/codes"
 )
 
@@ -65,7 +65,7 @@ func decodeJWTClaims(t *testing.T, token string) actoridjwt.WireClaims {
 
 func TestMintWorkerActorJwt(t *testing.T) {
 	st, actor := newFakeStoreWithActor("team-a", "my-actor", "3b9f1e77-2c4d-4a80-91be-6d5c8f0a7e21")
-	s := New(st, &fakeControl{}, testAteletSPIFFEID, nil, testActorJWTIssuer, newTestJWTPool(t))
+	s := New(st, &fakeControl{}, testAteletSPIFFEID, nil, testActorJWTIssuer, newTestJWTPool(t), preview.NewForTest(t))
 
 	ctx := ateletauthtest.ContextWith(ateletauthtest.CertOn(t, "node-1"))
 	before := time.Now().Truncate(time.Second)
@@ -140,7 +140,7 @@ func uploadPendingStatus(node string) *ateapi.ActorStatus {
 
 func TestMintWorkerActorJwt_Errors(t *testing.T) {
 	st, actor := newFakeStoreWithActor("team-a", "my-actor", "3b9f1e77-2c4d-4a80-91be-6d5c8f0a7e21")
-	s := New(st, &fakeControl{}, testAteletSPIFFEID, nil, testActorJWTIssuer, newTestJWTPool(t))
+	s := New(st, &fakeControl{}, testAteletSPIFFEID, nil, testActorJWTIssuer, newTestJWTPool(t), preview.NewForTest(t))
 	authed := ateletauthtest.ContextWith(ateletauthtest.CertOn(t, "node-1"))
 
 	valid := func() *ateapi.MintWorkerActorJwtRequest {
@@ -150,10 +150,9 @@ func TestMintWorkerActorJwt_Errors(t *testing.T) {
 			Audiences: []string{"snapshot-plugin"},
 		}
 	}
-	const otherActorUID = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"
 	// onWorker is an actor status naming worker-1, which runs on node-1.
 	onWorker := func(state ateapi.ActorState) *ateapi.ActorStatus {
-		return &ateapi.ActorStatus{State: state, WorkerAssignment: &ateapi.WorkerAssignment{Worker: &ateapi.ObjectRef{Name: "worker-1"}}}
+		return &ateapi.ActorStatus{State: state, WorkerAssignment: &ateapi.WorkerAssignment{Worker: &ateapi.ObjectRef{Name: "worker-1"}, NodeName: "node-1"}}
 	}
 	// pausingOnWorker is an async suspend in progress: SUSPENDING on worker-1
 	// with a latest snapshot that is not yet captured.
@@ -164,22 +163,13 @@ func TestMintWorkerActorJwt_Errors(t *testing.T) {
 		status.Snapshots = []*ateapi.Snapshot{{Uuid: "snap-1", Generation: 1, Owner: ateapi.SnapshotOwner_SNAPSHOT_OWNER_ACTOR}}
 		return status
 	}
-	released := map[string]string{}
-	rebooked := map[string]string{otherActorUID: "worker-1"}
 	tests := []struct {
 		name   string
 		ctx    context.Context
 		mutate func(*ateapi.MintWorkerActorJwtRequest)
 		// status, when set, replaces the actor's status for the case.
 		status *ateapi.ActorStatus
-		// assignments, when set, replaces the store's worker assignments
-		// (actor UID to worker) for the case. By default worker-1 holds the
-		// actor.
-		assignments map[string]string
-		// assignmentErr, when set, fails the store's worker assignment
-		// lookup.
-		assignmentErr error
-		want          codes.Code
+		want   codes.Code
 	}{
 		{
 			name:   "running actor on its worker's node",
@@ -205,85 +195,6 @@ func TestMintWorkerActorJwt_Errors(t *testing.T) {
 			ctx:    authed,
 			status: pausingOnWorker(),
 			want:   codes.OK,
-		},
-		{
-			// Suspend and crash release the worker before they clear the
-			// actor's status, which keeps naming the worker until they do.
-			name:        "running actor whose worker was released",
-			ctx:         authed,
-			status:      onWorker(ateapi.ActorState_ACTOR_STATE_RUNNING),
-			assignments: released,
-			want:        codes.NotFound,
-		},
-		{
-			// A resume that finds its worker ineligible releases it, then
-			// crashes the actor.
-			name:        "resuming actor whose worker was released",
-			ctx:         authed,
-			status:      onWorker(ateapi.ActorState_ACTOR_STATE_RESUMING),
-			assignments: released,
-			want:        codes.NotFound,
-		},
-		{
-			name:        "suspending actor whose worker was released",
-			ctx:         authed,
-			status:      onWorker(ateapi.ActorState_ACTOR_STATE_SUSPENDING),
-			assignments: released,
-			want:        codes.NotFound,
-		},
-		{
-			name:        "pausing actor whose worker was released",
-			ctx:         authed,
-			status:      pausingOnWorker(),
-			assignments: released,
-			want:        codes.NotFound,
-		},
-		{
-			// The released worker took another actor. Its node hosts that one,
-			// not this one.
-			name:        "running actor whose worker was rebooked for another actor",
-			ctx:         authed,
-			status:      onWorker(ateapi.ActorState_ACTOR_STATE_RUNNING),
-			assignments: rebooked,
-			want:        codes.NotFound,
-		},
-		{
-			name:        "resuming actor whose worker was rebooked for another actor",
-			ctx:         authed,
-			status:      onWorker(ateapi.ActorState_ACTOR_STATE_RESUMING),
-			assignments: rebooked,
-			want:        codes.NotFound,
-		},
-		{
-			name:        "suspending actor whose worker was rebooked for another actor",
-			ctx:         authed,
-			status:      onWorker(ateapi.ActorState_ACTOR_STATE_SUSPENDING),
-			assignments: rebooked,
-			want:        codes.NotFound,
-		},
-		{
-			name:        "pausing actor whose worker was rebooked for another actor",
-			ctx:         authed,
-			status:      pausingOnWorker(),
-			assignments: rebooked,
-			want:        codes.NotFound,
-		},
-		{
-			// The store binds the actor to a different worker than its status
-			// names, so the status's worker does not host it.
-			name:        "actor held by a worker other than the one its status names",
-			ctx:         authed,
-			status:      onWorker(ateapi.ActorState_ACTOR_STATE_RUNNING),
-			assignments: map[string]string{actor.GetMetadata().GetUid(): "worker-2"},
-			want:        codes.NotFound,
-		},
-		{
-			// A failed lookup refuses the mint rather than trusting the status.
-			name:          "worker assignment lookup fails",
-			ctx:           authed,
-			status:        onWorker(ateapi.ActorState_ACTOR_STATE_RUNNING),
-			assignmentErr: errors.New("connection reset"),
-			want:          codes.Internal,
 		},
 		{
 			name: "unauthenticated",
@@ -367,17 +278,6 @@ func TestMintWorkerActorJwt_Errors(t *testing.T) {
 			want: codes.OK,
 		},
 		{
-			// Only a SUSPENDED actor is hosted by a node with no worker.
-			name: "suspending actor with no worker",
-			ctx:  authed,
-			status: func() *ateapi.ActorStatus {
-				status := uploadPendingStatus("node-1")
-				status.State = ateapi.ActorState_ACTOR_STATE_SUSPENDING
-				return status
-			}(),
-			want: codes.NotFound,
-		},
-		{
 			// A crash clears the worker but leaves assigned_node on the last
 			// node. Nothing is hosted there, so nothing may be minted.
 			name:   "crashed actor on its last node",
@@ -386,11 +286,11 @@ func TestMintWorkerActorJwt_Errors(t *testing.T) {
 			want:   codes.NotFound,
 		},
 		{
-			// A revert releases the worker but keeps the assignment until it
-			// finalizes. The node no longer runs the actor.
-			name:   "reverting actor with a stale assignment",
+			// A revert discards the actor's worker, so its node no longer runs
+			// the actor.
+			name:   "reverting actor on its worker's node",
 			ctx:    authed,
-			status: &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_REVERTING, WorkerAssignment: &ateapi.WorkerAssignment{Worker: &ateapi.ObjectRef{Name: "worker-1"}}},
+			status: onWorker(ateapi.ActorState_ACTOR_STATE_REVERTING),
 			want:   codes.NotFound,
 		},
 		{
@@ -398,12 +298,6 @@ func TestMintWorkerActorJwt_Errors(t *testing.T) {
 			name:   "actor hosted by no node",
 			ctx:    authed,
 			status: &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_SUSPENDED},
-			want:   codes.NotFound,
-		},
-		{
-			name:   "actor assigned to a worker the store has lost",
-			ctx:    authed,
-			status: &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_RUNNING, WorkerAssignment: &ateapi.WorkerAssignment{Worker: &ateapi.ObjectRef{Name: "worker-gone"}}},
 			want:   codes.NotFound,
 		},
 		{
@@ -422,18 +316,12 @@ func TestMintWorkerActorJwt_Errors(t *testing.T) {
 		},
 	}
 	hostedStatus := actor.GetStatus()
-	hostedAssignments := st.assignments
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			actor.Status = hostedStatus
 			if tc.status != nil {
 				actor.Status = tc.status
 			}
-			st.assignments = hostedAssignments
-			if tc.assignments != nil {
-				st.assignments = tc.assignments
-			}
-			st.assignmentErr = tc.assignmentErr
 			req := valid()
 			if tc.mutate != nil {
 				tc.mutate(req)
@@ -456,7 +344,7 @@ func TestNodeRefusalLogNamesCredential(t *testing.T) {
 
 	st, actor := newFakeStoreWithActor("team-a", "my-actor", "3b9f1e77-2c4d-4a80-91be-6d5c8f0a7e21")
 	csr, _ := generateTestCSR(t)
-	s := New(st, &fakeControl{}, testAteletSPIFFEID, newTestCAPool(t), testActorJWTIssuer, newTestJWTPool(t))
+	s := New(st, &fakeControl{}, testAteletSPIFFEID, newTestCAPool(t), testActorJWTIssuer, newTestJWTPool(t), preview.NewForTest(t))
 	// The actor's worker runs on node-1.
 	otherNode := ateletauthtest.ContextWith(ateletauthtest.CertOn(t, "node-2"))
 	actorRef := &ateapi.ObjectRef{Atespace: "team-a", Name: "my-actor"}

@@ -6,7 +6,7 @@ everything under it.
 
 - **Upstream:** github.com/kata-containers/kata-containers
 - **Version:** tag `3.31.0`. The microVM demo's runtime assets track a newer kata
-  (see `hack/microvm-assets/assemble.sh` `KATA_VER`, currently `4.3.1`); the four
+  (see `cmd/ate-setup/internal/steps/microvm.go` `defaultKataVersion`, currently `4.3.1`); the four
   vendored `.proto` files are byte-identical between `3.31.0` and `4.3.1` (verified
   2026-10-23), so the generated Go needs no re-vendor.
 - **License:** Apache-2.0 — `./LICENSE` is the upstream license verbatim (mirrored to
@@ -42,7 +42,8 @@ the message types are needed.
 ### RPCs actually used
 
 ateworker drives a small subset of `AgentService`:
-`CreateSandbox`, `CreateContainer`, `StartContainer`, `UpdateInterface`, `UpdateRoutes`,
+`CreateSandbox`, `CreateContainer`, `CloseStdin`, `StartContainer`, `SignalProcess`,
+`WaitProcess`, `StatsContainer`, `ReseedRandomDev`, `UpdateInterface`, `UpdateRoutes`,
 `AddARPNeighbors`, `ReadStdout`, `ReadStderr`.
 
 ### Regenerating

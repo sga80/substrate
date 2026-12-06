@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -28,6 +28,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -185,5 +187,14 @@ func URL(probe *ateworkerpb.WakeupProbe, actorIP string) (string, error) {
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
 	}
-	return fmt.Sprintf("http://%s:%d%s", actorIP, port, path), nil
+	decodedPath, err := url.PathUnescape(path)
+	if err != nil {
+		return "", fmt.Errorf("invalid path %q: %w", path, err)
+	}
+	return (&url.URL{
+		Scheme:  "http",
+		Host:    net.JoinHostPort(actorIP, strconv.Itoa(int(port))),
+		Path:    decodedPath,
+		RawPath: path,
+	}).String(), nil
 }

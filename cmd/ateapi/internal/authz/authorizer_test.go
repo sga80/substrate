@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -51,6 +51,16 @@ func TestContextualTuples(t *testing.T) {
 			want:   []*openfgav1.TupleKey{parentGlobal("worker:w-1")},
 		},
 		{
+			name:   "csi driver",
+			object: CSIDriverObject("csi-nfs"),
+			want:   []*openfgav1.TupleKey{parentGlobal("csi_driver:csi-nfs")},
+		},
+		{
+			name:   "external volume class",
+			object: ExternalVolumeClassObject("nfs-gold"),
+			want:   []*openfgav1.TupleKey{parentGlobal("external_volume_class:nfs-gold")},
+		},
+		{
 			name:   "actor",
 			object: ActorObject("team-a", "runner"),
 			want: []*openfgav1.TupleKey{
@@ -64,6 +74,14 @@ func TestContextualTuples(t *testing.T) {
 			want: []*openfgav1.TupleKey{
 				parentAtespace("atespace:shared", "actor_template:shared/tmpl"),
 				parentGlobal("atespace:shared"),
+			},
+		},
+		{
+			name:   "external volume",
+			object: ExternalVolumeObject("team-a", "ctx"),
+			want: []*openfgav1.TupleKey{
+				parentAtespace("atespace:team-a", "external_volume:team-a/ctx"),
+				parentGlobal("atespace:team-a"),
 			},
 		},
 		{

@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -23,32 +23,46 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	ktesting "k8s.io/client-go/testing"
 
 	"go.ate.dev/substrate/cmd/ate-setup/internal/config"
 	"go.ate.dev/substrate/cmd/ate-setup/internal/kube"
 	"go.ate.dev/substrate/pkg/postgressetup"
 )
 
-// The digest exists to turn an envFrom change into a rollout, so what matters
-// is that it moves when a value does and holds still otherwise.
+// The digest exists to turn an environment or configuration change into a
+// rollout, so what matters is that it moves when a value does and holds still
+// otherwise.
 func TestEnvHash(t *testing.T) {
 	cm := map[string]string{"A": "1", "B": "2"}
+	authn := map[string]string{"authentication.yaml": "jwtProviders: []"}
+	apiConfig := map[string]string{"apiconfig.textproto": `logging { level: "info" }`}
 	secret := map[string][]byte{"DSN": []byte("postgresql://h/atepg")}
 
-	base := envHash(cm, secret)
-	if base != envHash(map[string]string{"B": "2", "A": "1"}, secret) {
+	base := envHash(cm, authn, apiConfig, secret)
+	if base != envHash(map[string]string{"B": "2", "A": "1"}, authn, apiConfig, secret) {
 		t.Error("envHash() depends on map iteration order")
 	}
-	if base == envHash(cm, map[string][]byte{"DSN": []byte("postgresql://other/atepg")}) {
+	if base == envHash(cm, authn, apiConfig, map[string][]byte{"DSN": []byte("postgresql://other/atepg")}) {
 		t.Error("envHash() did not change when the DSN did")
 	}
-	if base == envHash(map[string]string{"A": "1"}, secret) {
+	if base == envHash(map[string]string{"A": "1"}, authn, apiConfig, secret) {
 		t.Error("envHash() did not change when a ConfigMap key was removed")
 	}
-	// The two sources are hashed into the same stream, so they need a
-	// separator to stay distinguishable.
-	if envHash(map[string]string{"X": "1"}, nil) == envHash(nil, map[string][]byte{"X": []byte("1")}) {
+	if base == envHash(cm, map[string]string{"authentication.yaml": "jwtProviders: [- name: other]"}, apiConfig, secret) {
+		t.Error("envHash() did not change when authentication.yaml did")
+	}
+	if base == envHash(cm, authn, map[string]string{"apiconfig.textproto": `logging { level: "debug" }`}, secret) {
+		t.Error("envHash() did not change when apiconfig.textproto did")
+	}
+	// The sources are hashed into the same stream, so they need
+	// separators to stay distinguishable.
+	if envHash(map[string]string{"X": "1"}, nil, nil, nil) == envHash(nil, nil, nil, map[string][]byte{"X": []byte("1")}) {
 		t.Error("envHash() does not distinguish the ConfigMap from the Secret")
+	}
+	if envHash(nil, map[string]string{"X": "1"}, nil, nil) == envHash(nil, nil, map[string]string{"X": "1"}, nil) {
+		t.Error("envHash() does not distinguish authn from apiConfig")
 	}
 }
 
@@ -532,7 +546,7 @@ func TestAnnotateAPIServerEnvHash(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GetDeployment() error = %v", err)
 		}
-		want := envHash(nil, secret.Data)
+		want := envHash(nil, nil, nil, secret.Data)
 		if got := dep.Spec.Template.Annotations[envHashAnnotation]; got != want {
 			t.Errorf("%s = %q, want %q", envHashAnnotation, got, want)
 		}
@@ -692,6 +706,164 @@ spec:
 	}
 	if err := setAPIServerAuthzArgs(objs, "alice"); err == nil {
 		t.Error("setAPIServerAuthzArgs() without deployment/ate-api-server error = nil, want an error")
+	}
+}
+
+func TestSetAPIServerEgressGatewayArgs(t *testing.T) {
+	const manifest = `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ate-api-server
+  namespace: ate-system
+spec:
+  template:
+    spec:
+      containers:
+      - name: ate-api-server
+        args:
+        - --config-file=/run/apiconfig.ate.dev/apiconfig.textproto
+        - --egress-gateway-spiffe-id=stale
+`
+	const (
+		egress = "spiffe://cluster.local/ns/ate-system/sa/atenet-egress"
+		a      = "spiffe://cluster.local/ns/ate-system/sa/sts-credential-provider"
+		b      = "spiffe://cluster.local/ns/plugins/sa/other"
+	)
+	for _, tc := range []struct {
+		name     string
+		extras   []string
+		noEgress bool
+		want     []string
+	}{
+		{
+			name:   "gateway first, then extras without duplicates",
+			extras: []string{a, egress, b, a},
+			want: []string{
+				"--config-file=/run/apiconfig.ate.dev/apiconfig.textproto",
+				"--egress-gateway-spiffe-id=" + egress,
+				"--egress-gateway-spiffe-id=" + a,
+				"--egress-gateway-spiffe-id=" + b,
+			},
+		},
+		{
+			name: "no extras drops the flag",
+			want: []string{"--config-file=/run/apiconfig.ate.dev/apiconfig.textproto"},
+		},
+		{
+			name:     "no atenet-egress and no extras passes an empty value",
+			noEgress: true,
+			want: []string{
+				"--config-file=/run/apiconfig.ate.dev/apiconfig.textproto",
+				"--egress-gateway-spiffe-id=",
+			},
+		},
+		{
+			name:     "no atenet-egress passes only the extras",
+			extras:   []string{a, b, a},
+			noEgress: true,
+			want: []string{
+				"--config-file=/run/apiconfig.ate.dev/apiconfig.textproto",
+				"--egress-gateway-spiffe-id=" + a,
+				"--egress-gateway-spiffe-id=" + b,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objs, err := kube.DecodeManifestBytes([]byte(manifest))
+			if err != nil {
+				t.Fatalf("DecodeManifestBytes() error = %v", err)
+			}
+			if err := setAPIServerEgressGatewayArgs(objs, "ate-system", tc.extras, tc.noEgress); err != nil {
+				t.Fatalf("setAPIServerEgressGatewayArgs() error = %v", err)
+			}
+			containers, _, _ := unstructured.NestedSlice(objs[0].Object, "spec", "template", "spec", "containers")
+			args, _, _ := unstructured.NestedStringSlice(containers[0].(map[string]any), "args")
+			if diff := cmp.Diff(tc.want, args); diff != "" {
+				t.Errorf("ate-api-server args (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// Both deploys of ate-api-server apply through applyWithAPIServerEnvHash, so
+// the configured address and the gateway roles have to reach the Deployment
+// there.
+func TestApplyWithAPIServerEnvHashSetsArgs(t *testing.T) {
+	const manifest = `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ate-api-server
+  namespace: ate-system
+spec:
+  template:
+    spec:
+      containers:
+      - name: ate-api-server
+        args:
+        - --default-egress-gateway-address=atenet-egress.ate-system.svc:443
+`
+	const owners = "system:serviceaccount:ate-system:ate-client"
+	for _, tc := range []struct {
+		name               string
+		address            string
+		noRouter, noEgress bool
+		want               []string
+	}{
+		{
+			name:    "a set address replaces the manifest's",
+			address: "egress.example.svc:8443",
+			want: []string{
+				"--authz-bootstrap-owners=" + owners,
+				"--default-egress-gateway-address=egress.example.svc:8443",
+			},
+		},
+		{
+			name: "an empty address drops the flag",
+			want: []string{"--authz-bootstrap-owners=" + owners},
+		},
+		{
+			name:     "no atenet-router passes an empty router role",
+			noRouter: true,
+			want: []string{
+				"--authz-bootstrap-owners=" + owners,
+				"--ingress-router-spiffe-id=",
+			},
+		},
+		{
+			name:     "no atenet-egress passes an empty egress role",
+			noEgress: true,
+			want: []string{
+				"--authz-bootstrap-owners=" + owners,
+				"--egress-gateway-spiffe-id=",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kc, dc := fakeDeleteKube(t, nil, nil)
+			// The fake dynamic client has no server-side apply, so read the
+			// object off the apply request.
+			dep := &unstructured.Unstructured{}
+			dc.PrependReactor("patch", "deployments", func(action ktesting.Action) (bool, runtime.Object, error) {
+				if err := dep.UnmarshalJSON(action.(ktesting.PatchAction).GetPatch()); err != nil {
+					return true, nil, err
+				}
+				return true, dep, nil
+			})
+			e := &Env{Kube: kc, Cfg: &config.Config{
+				APIAuthzBootstrapOwners:     owners,
+				DefaultEgressGatewayAddress: tc.address,
+				NoAtenetRouter:              tc.noRouter,
+				NoAtenetEgress:              tc.noEgress,
+			}}
+			if err := e.applyWithAPIServerEnvHash(t.Context(), []byte(manifest)); err != nil {
+				t.Fatalf("applyWithAPIServerEnvHash() error = %v", err)
+			}
+			containers, _, _ := unstructured.NestedSlice(dep.Object, "spec", "template", "spec", "containers")
+			args, _, _ := unstructured.NestedStringSlice(containers[0].(map[string]any), "args")
+			if diff := cmp.Diff(tc.want, args); diff != "" {
+				t.Errorf("ate-api-server args (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
 

@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -22,6 +22,8 @@ import (
 	"github.com/spf13/pflag"
 
 	"go.ate.dev/substrate/cmd/atenet/internal/router/ingress"
+	"go.ate.dev/substrate/internal/preview"
+	"go.ate.dev/substrate/internal/serverboot/pprofserver"
 )
 
 func TestRouterConfigValidate(t *testing.T) {
@@ -46,6 +48,48 @@ func TestRouterConfigValidate(t *testing.T) {
 			name:    "unknown router rejected",
 			cfg:     routerConfig{Mode: ModeIngress, AtenetRouter: "blah"},
 			wantErr: "--atenet-dataplane must be",
+		},
+		{
+			name:    "negative pprof mutex fraction rejected",
+			cfg:     routerConfig{Mode: ModeIngress, Pprof: &pprofserver.Config{MutexFraction: -1}},
+			wantErr: "--pprof-mutex-fraction (ATE_PPROF_MUTEX_FRACTION) must not be negative",
+		},
+		{
+			name: "credential providers paired by position are valid",
+			cfg: routerConfig{Mode: ModeEgress, CredentialProvider: credentialProviderConfig{
+				Names: []string{"k8s.io", "sts.example.com"}, Addresses: []string{"a:1", "b:1"}, ServerNames: []string{"a", "b"},
+			}},
+		},
+		{
+			name:    "empty credential provider address rejected",
+			cfg:     routerConfig{Mode: ModeEgress, CredentialProvider: credentialProviderConfig{Names: []string{"k8s.io"}, Addresses: []string{""}}},
+			wantErr: "--credential-provider-address must not be empty",
+		},
+		{
+			name:    "credential provider name without an address rejected",
+			cfg:     routerConfig{Mode: ModeEgress, CredentialProvider: credentialProviderConfig{Names: []string{"k8s.io"}}},
+			wantErr: "want one per address",
+		},
+		{
+			name: "credential provider server names not paired rejected",
+			cfg: routerConfig{Mode: ModeEgress, CredentialProvider: credentialProviderConfig{
+				Names: []string{"k8s.io", "sts.example.com"}, Addresses: []string{"a:1", "b:1"}, ServerNames: []string{"a"},
+			}},
+			wantErr: "want one per address or none",
+		},
+		{
+			name: "repeated credential provider name rejected",
+			cfg: routerConfig{Mode: ModeEgress, CredentialProvider: credentialProviderConfig{
+				Names: []string{"k8s.io", "k8s.io"}, Addresses: []string{"a:1", "b:1"},
+			}},
+			wantErr: `"k8s.io" repeats`,
+		},
+		{
+			name: "empty credential provider name next to another rejected",
+			cfg: routerConfig{Mode: ModeEgress, CredentialProvider: credentialProviderConfig{
+				Names: []string{"", "k8s.io"}, Addresses: []string{"a:1", "b:1"},
+			}},
+			wantErr: "must be the only provider",
 		},
 		{
 			name:    "negative extproc-max-requests rejected",
@@ -117,6 +161,20 @@ func TestRouterConfigValidate(t *testing.T) {
 		{
 			name: "egress mode ignores upstream-connect",
 			cfg:  routerConfig{Mode: ModeEgress, UpstreamConnect: true},
+		},
+		{
+			name: "client certificate SDS on the Envoy egress gateway accepted",
+			cfg:  routerConfig{Mode: ModeEgress, ClientCertSDSPath: "/run/sds.sock"},
+		},
+		{
+			name:    "client certificate SDS on the ingress router rejected",
+			cfg:     routerConfig{Mode: ModeIngress, ParkedRequest: ingress.ParkedRequestConfig{Max: ingress.DefaultParkedRequestMax}, ClientCertSDSPath: "/run/sds.sock"},
+			wantErr: "--client-cert-sds-uds-path only applies",
+		},
+		{
+			name:    "client certificate SDS on agentgateway rejected",
+			cfg:     routerConfig{Mode: ModeEgress, AtenetRouter: string(atenetRouterAgentgateway), ClientCertSDSPath: "/run/sds.sock"},
+			wantErr: "--client-cert-sds-uds-path only applies",
 		},
 		{
 			name:    "negative drain-delay rejected",
@@ -377,7 +435,7 @@ func routerManifestFlags(t *testing.T) *pflag.FlagSet {
 		if c.Name != "atenet-router" {
 			continue
 		}
-		cmd := NewRouterCmd()
+		cmd := NewRouterCmd(nil)
 		if len(c.Args) == 0 || c.Args[0] != cmd.Name() {
 			t.Fatalf("the atenet-router container's args are %v; they should invoke the %q subcommand", c.Args, cmd.Name())
 		}
@@ -489,5 +547,32 @@ func TestSetOtlpCollectorClearsPreviousCollector(t *testing.T) {
 	}
 	if tr := x.buildTracing(); tr != nil {
 		t.Errorf("buildTracing() = %v, want nil after a rejected address", tr)
+	}
+}
+
+func TestNewRouterServer_RequiresGates(t *testing.T) {
+	t.Run("NewRouterServer", func(t *testing.T) {
+		_, err := NewRouterServer(routerConfig{Mode: ModeEgress})
+		if err == nil || !strings.Contains(err.Error(), "Gates") {
+			t.Fatalf("NewRouterServer() error = %v, want error naming Gates", err)
+		}
+	})
+	for _, tc := range []struct {
+		name  string
+		gates func() *preview.Gates
+	}{
+		{name: "nil getter"},
+		{name: "getter returns nil", gates: func() *preview.Gates { return nil }},
+	} {
+		t.Run("NewRouterCmd/"+tc.name, func(t *testing.T) {
+			cmd := NewRouterCmd(tc.gates)
+			cmd.SilenceUsage = true
+			cmd.SilenceErrors = true
+			cmd.SetArgs([]string{"--mode=egress"})
+			err := cmd.Execute()
+			if err == nil || !strings.Contains(err.Error(), "Gates") {
+				t.Fatalf("Execute() error = %v, want error naming Gates", err)
+			}
+		})
 	}
 }

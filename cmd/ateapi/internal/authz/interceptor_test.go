@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -483,6 +483,10 @@ func TestUnaryServerInterceptor_LifecycleEgressWorkerAndTagChecks(t *testing.T) 
 		Metadata: &ateapi.ResourceMetadata{Atespace: "team-a", Name: "v1"},
 	}}}
 	deleteTag := rpcCall{ateapi.Control_DeleteTag_FullMethodName, &ateapi.DeleteTagRequest{Tag: tag}}
+	externalVolume := &ateapi.ObjectRef{Atespace: "team-a", Name: "ctx"}
+	getExternalVolume := rpcCall{ateapi.Control_GetExternalVolume_FullMethodName, &ateapi.GetExternalVolumeRequest{ExternalVolume: externalVolume}}
+	listExternalVolumes := rpcCall{ateapi.Control_ListExternalVolumes_FullMethodName, &ateapi.ListExternalVolumesRequest{Atespace: "team-a"}}
+	listAllExternalVolumes := rpcCall{ateapi.Control_ListExternalVolumes_FullMethodName, &ateapi.ListExternalVolumesRequest{}}
 	mintJWT := rpcCall{ateapi.Control_MintActorJwt_FullMethodName, &ateapi.MintActorJwtRequest{Actor: actor}}
 	mintCert := rpcCall{ateapi.Control_MintActorCertificate_FullMethodName, &ateapi.MintActorCertificateRequest{Actor: actor}}
 	// cloneTag creates an actor in atespace from team-a's tag v1, with a
@@ -586,7 +590,17 @@ func TestUnaryServerInterceptor_LifecycleEgressWorkerAndTagChecks(t *testing.T) 
 		// Only the egress gateway mints actor credentials; not even owners.
 		{"editor cannot mint actor JWT", "editor", mintJWT, codes.PermissionDenied},
 		{"global owner cannot mint actor JWT", "global-owner", mintJWT, codes.PermissionDenied},
+		{"bootstrap owner cannot mint actor JWT", "bootstrap-owner", mintJWT, codes.PermissionDenied},
 		{"bootstrap owner cannot mint actor certificate", "bootstrap-owner", mintCert, codes.PermissionDenied},
+
+		// External volumes: viewers read within the owning atespace.
+		{"viewer gets external volume", "viewer", getExternalVolume, codes.OK},
+		{"global viewer gets external volume", "global-viewer", getExternalVolume, codes.OK},
+		{"outsider cannot get external volume", "outsider", getExternalVolume, codes.PermissionDenied},
+		{"viewer lists external volumes", "viewer", listExternalVolumes, codes.OK},
+		{"outsider cannot list external volumes", "outsider", listExternalVolumes, codes.PermissionDenied},
+		{"global viewer lists all external volumes", "global-viewer", listAllExternalVolumes, codes.OK},
+		{"atespace editor cannot list all external volumes", "editor", listAllExternalVolumes, codes.PermissionDenied},
 	}
 
 	interceptor := UnaryServerInterceptor(authorizer)
@@ -626,8 +640,8 @@ func TestUnaryServerInterceptor_SystemPrincipals(t *testing.T) {
 	)
 	authorizer, _, err := New(ctx, pool, fgaServer, nil, SystemPrincipals{
 		ControllerSPIFFEID:       controllerID,
-		EgressGatewaySPIFFEID:    egressID,
-		IngressRouterSPIFFEID:    routerID,
+		EgressGatewaySPIFFEIDs:   []string{egressID},
+		IngressRouterSPIFFEIDs:   []string{routerID},
 		AteletSPIFFEID:           ateletID,
 		APIServerSidecarSPIFFEID: pluginID,
 	})
@@ -711,6 +725,7 @@ func TestUnaryServerInterceptor_SystemPrincipals(t *testing.T) {
 		{"ingress router cannot get egress policy", mtls(routerID), getEgress, codes.PermissionDenied},
 		{"ingress router cannot create worker", mtls(routerID), createWorker, codes.PermissionDenied},
 		{"ingress router cannot mint actor JWT", mtls(routerID), mintJWT, codes.PermissionDenied},
+		{"controller cannot mint actor JWT", mtls(controllerID), mintJWT, codes.PermissionDenied},
 		{"controller cannot mint actor certificate", mtls(controllerID), mintCert, codes.PermissionDenied},
 
 		// atelet reads egress policies for the worker that enforces them, and

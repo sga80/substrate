@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -63,7 +63,7 @@ func TestDefaultTTLIsTheFlagDefault(t *testing.T) {
 		t.Fatal("no --leaf-cert-ttl flag")
 	}
 	if got, want := flag.DefValue, defaultTTL.String(); got != want {
-		t.Errorf("--leaf-cert-ttl default = %q; want %q, the same constant newMinter and newServer fall back to", got, want)
+		t.Errorf("--leaf-cert-ttl default = %q; want %q, the same constant newMinter and NewServer fall back to", got, want)
 	}
 	if err := (config{LeafCertTTL: defaultTTL}).validateTTL(); err != nil {
 		t.Errorf("validateTTL(defaultTTL) = %v; the default has to be a value run will start with", err)

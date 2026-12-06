@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
+	"go.ate.dev/substrate/cmd/ate-setup/internal/config"
 	"go.ate.dev/substrate/cmd/ate-setup/internal/kube"
 	"go.ate.dev/substrate/cmd/ate-setup/internal/log"
 )
@@ -43,12 +44,18 @@ type DeployOptions struct {
 	// SetupCSI additionally installs the CSI driver (nfs, hostpath, both, none).
 	// Kind only. The hostpath driver is Kind only.
 	SetupCSI string
+	// SandboxClasses selects the default SandboxConfigs to install
+	// (comma-separated: gvisor, microvm; empty defaults to both).
+	SandboxClasses string
 }
 
 // Validate checks the options that can be checked without configuration or a
 // cluster, so the command can reject them while cobra is still parsing.
 func (o DeployOptions) Validate() error {
-	return ValidateCSIDriver(o.SetupCSI)
+	if err := ValidateCSIDriver(o.SetupCSI); err != nil {
+		return err
+	}
+	return ValidateSandboxClasses(o.SandboxClasses)
 }
 
 // DeployAteSystem installs the whole control plane: CRDs, RBAC, the
@@ -64,7 +71,7 @@ func (e *Env) DeployAteSystem(ctx context.Context, opts DeployOptions) error {
 	}
 	// Fail fast on an unusable credential provider selection before touching
 	// the cluster.
-	provider, err := e.Cfg.CredentialProvider()
+	providers, err := e.credentialProviders()
 	if err != nil {
 		return err
 	}
@@ -78,13 +85,29 @@ func (e *Env) DeployAteSystem(ctx context.Context, opts DeployOptions) error {
 	if err := e.CheckCSIDriver(opts.SetupCSI); err != nil {
 		return err
 	}
+	gvisor, microvm, err := parseSandboxClasses(opts.SandboxClasses)
+	if err != nil {
+		return err
+	}
 	// The snapshot location is only written into ate-api-server's ConfigMap
 	// partway through, so check it before the cluster is touched.
 	if _, err := clusterSnapshotLocation(e.Cfg.SnapshotLocation, e.Cfg.PreviewGates); err != nil {
 		return err
 	}
+	// Likewise the egress upstream CA bundle. The gateway that mounts it is
+	// applied last.
+	if err := e.checkEgressUpstreamCABundle(ctx); err != nil {
+		return err
+	}
 	if err := e.requireNoWorkerPods(ctx); err != nil {
 		return err
+	}
+	var microvmPrep *microVMPrepared
+	if microvm {
+		microvmPrep, err = e.prepareMicroVMDeps(ctx)
+		if err != nil {
+			return err
+		}
 	}
 
 	// The namespace has to exist before RBAC or CRDs are applied.
@@ -98,6 +121,9 @@ func (e *Env) DeployAteSystem(ctx context.Context, opts DeployOptions) error {
 	if err := e.DeployCRDs(ctx); err != nil {
 		return err
 	}
+	if err := e.applyInitialSandboxConfigs(ctx, gvisor); err != nil {
+		return err
+	}
 
 	if err := e.EnsureAPIServerPrerequisites(ctx); err != nil {
 		return err
@@ -109,10 +135,6 @@ func (e *Env) DeployAteSystem(ctx context.Context, opts DeployOptions) error {
 		return err
 	}
 	if err := e.SetupCSI(ctx, opts.SetupCSI); err != nil {
-		return err
-	}
-
-	if err := e.DeploySandboxConfig(ctx); err != nil {
 		return err
 	}
 
@@ -153,22 +175,32 @@ func (e *Env) DeployAteSystem(ctx context.Context, opts DeployOptions) error {
 		return err
 	}
 
-	// Deploy egress gateway explicitly so kind and experimental modes are applied.
-	if err := e.EnsureEgressMITMCAPoolSecret(ctx); err != nil {
+	if err := e.removeSkippedGateways(ctx); err != nil {
 		return err
 	}
-	// After the podcertificate controller: the provider serves with a
-	// projected pod certificate.
-	if provider.Kubernetes() {
-		err = e.deployK8sCredentialProvider(ctx)
-	} else {
-		err = e.removeK8sCredentialProvider(ctx)
+	if !e.Cfg.NoAtenetEgress {
+		// Deploy egress gateway explicitly so kind and experimental modes are applied.
+		if err := e.EnsureEgressMITMCAPoolSecret(ctx); err != nil {
+			return err
+		}
+		// After the podcertificate controller: the provider serves with a
+		// projected pod certificate.
+		if config.HasKubernetesProvider(providers) {
+			err = e.deployK8sCredentialProvider(ctx)
+		} else {
+			err = e.removeK8sCredentialProvider(ctx)
+		}
+		if err != nil {
+			return err
+		}
+		if err := e.applyAtenetEgress(ctx, providers); err != nil {
+			return err
+		}
 	}
-	if err != nil {
-		return err
-	}
-	if err := e.applyAtenetEgress(ctx, provider); err != nil {
-		return err
+	if microvmPrep != nil {
+		if err := e.applyMicroVMSandboxConfig(ctx, microvmPrep); err != nil {
+			return err
+		}
 	}
 
 	log.Step("Waiting for ATE system components to be ready...")
@@ -178,22 +210,113 @@ func (e *Env) DeployAteSystem(ctx context.Context, opts DeployOptions) error {
 		rollout{kube.KindDeployment, "ate-api-server"},
 		rollout{kube.KindDeployment, "ate-idp-server"},
 		rollout{kube.KindDeployment, "ate-controller"},
-		rollout{kube.KindDeployment, "atenet-router"},
-		rollout{kube.KindDeployment, "atenet-egress"},
 		rollout{kube.KindDaemonSet, "atelet"},
 	)
-	if provider.Kubernetes() {
-		waits = append(waits, rollout{kube.KindDeployment, k8sCredentialProviderDeployment})
+	for _, name := range e.gatewayDeployments(providers) {
+		waits = append(waits, rollout{kube.KindDeployment, name})
 	}
 	for _, w := range waits {
 		if err := e.Kube.RolloutStatus(ctx, w.kind, e.Namespace(), w.name, e.Cfg.RolloutTimeout); err != nil {
 			return err
 		}
 	}
+	if err := e.RegisterCSIDrivers(ctx, opts.SetupCSI); err != nil {
+		return err
+	}
+	if err := e.RegisterExternalVolumeClasses(ctx, opts.SetupCSI); err != nil {
+		return err
+	}
 	if err := e.waitFakeWorkersync(ctx); err != nil {
 		return err
 	}
 	return e.applyOtelEndpointOverride(ctx)
+}
+
+// credentialProviders is the provider selection for atenet-egress, the only
+// caller of a provider. An install without atenet-egress needs none.
+func (e *Env) credentialProviders() ([]config.CredentialProvider, error) {
+	if e.Cfg.NoAtenetEgress {
+		return nil, nil
+	}
+	return e.Cfg.CredentialProviders()
+}
+
+// gatewayDeployments names the Deployments of the built-in gateways this
+// install has, and with atenet-egress the bundled credential provider when
+// providers selects it.
+func (e *Env) gatewayDeployments(providers []config.CredentialProvider) []string {
+	var names []string
+	if !e.Cfg.NoAtenetRouter {
+		names = append(names, "atenet-router")
+	}
+	if !e.Cfg.NoAtenetEgress {
+		names = append(names, "atenet-egress")
+		if config.HasKubernetesProvider(providers) {
+			names = append(names, k8sCredentialProviderDeployment)
+		}
+	}
+	return names
+}
+
+// removeSkippedGateways deletes the workload objects that ate-setup applied
+// for each skipped gateway. Without atenet-egress, it first deletes the
+// bundled credential provider.
+func (e *Env) removeSkippedGateways(ctx context.Context) error {
+	skipped := e.skippedGateways()
+	if len(skipped) == 0 {
+		return nil
+	}
+	log.Step("remove_skipped_gateways")
+	if e.Cfg.NoAtenetEgress {
+		// The provider goes first, so that a later failure cannot leave its
+		// cluster-wide Secret read behind.
+		provider, err := kube.LoadPath(e.k8sCredentialProviderPath(k8sCredentialProviderManifest))
+		if err != nil {
+			return err
+		}
+		if err := e.Kube.DeleteApplied(ctx, provider); err != nil {
+			return err
+		}
+	}
+	for _, gateway := range skipped {
+		objs, err := e.gatewayObjects(gateway)
+		if err != nil {
+			return err
+		}
+		if err := e.Kube.DeleteApplied(ctx, objs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// atenetManifests are the files that hold the workload objects of the two
+// gateways, for both dataplanes.
+var atenetManifests = [][]string{
+	{"atenet-router.yaml"},
+	{"components", "agentgateway", "configmap.yaml"},
+	{"atenet-egress.yaml"},
+}
+
+// gatewayObjects returns the workload objects of gateway. It reads
+// atenetManifests and not a render, so it holds the ConfigMaps of both
+// dataplanes, whichever one the install selects now. The files hold no
+// NetworkPolicy and no PodMonitoring. deploy atenet applies neither, so a
+// gateway that it installs again needs the NetworkPolicy in place.
+func (e *Env) gatewayObjects(gateway string) ([]*unstructured.Unstructured, error) {
+	var objs []*unstructured.Unstructured
+	for _, file := range atenetManifests {
+		defined, err := kube.LoadPath(e.Cfg.Manifest(file...))
+		if err != nil {
+			return nil, err
+		}
+		for _, obj := range defined {
+			if ofGateway(obj.GetName(), gateway) {
+				objs = append(objs, obj)
+			}
+		}
+	}
+	return objs, nil
 }
 
 // DeployPodCertificateController creates any missing signer CA pools, applies
@@ -530,8 +653,13 @@ func (e *Env) ateletManifestPath() string {
 func (e *Env) DeployAtenet(ctx context.Context) error {
 	log.Step("deploy_atenet")
 
-	provider, err := e.Cfg.CredentialProvider()
+	providers, err := e.credentialProviders()
 	if err != nil {
+		return err
+	}
+	// The router and the credential provider are applied ahead of the egress
+	// gateway, so check its upstream CA bundle before any of them.
+	if err := e.checkEgressUpstreamCABundle(ctx); err != nil {
 		return err
 	}
 	if err := e.EnsureCRDs(ctx); err != nil {
@@ -547,33 +675,36 @@ func (e *Env) DeployAtenet(ctx context.Context) error {
 		return err
 	}
 
-	routerManifest, err := e.renderAtenetRouterManifest(ctx)
-	if err != nil {
+	if err := e.removeSkippedGateways(ctx); err != nil {
 		return err
 	}
-	if err := e.Kube.ApplyBytes(ctx, routerManifest); err != nil {
-		return err
+	if !e.Cfg.NoAtenetRouter {
+		routerManifest, err := e.renderAtenetRouterManifest(ctx)
+		if err != nil {
+			return err
+		}
+		if err := e.Kube.ApplyBytes(ctx, routerManifest); err != nil {
+			return err
+		}
 	}
-	if err := e.EnsureEgressMITMCAPoolSecret(ctx); err != nil {
-		return err
-	}
-	if provider.Kubernetes() {
-		err = e.deployK8sCredentialProvider(ctx)
-	} else {
-		err = e.removeK8sCredentialProvider(ctx)
-	}
-	if err != nil {
-		return err
-	}
-	if err := e.applyAtenetEgress(ctx, provider); err != nil {
-		return err
+	if !e.Cfg.NoAtenetEgress {
+		if err := e.EnsureEgressMITMCAPoolSecret(ctx); err != nil {
+			return err
+		}
+		if config.HasKubernetesProvider(providers) {
+			err = e.deployK8sCredentialProvider(ctx)
+		} else {
+			err = e.removeK8sCredentialProvider(ctx)
+		}
+		if err != nil {
+			return err
+		}
+		if err := e.applyAtenetEgress(ctx, providers); err != nil {
+			return err
+		}
 	}
 
-	deployments := []string{"atenet-router", "atenet-egress"}
-	if provider.Kubernetes() {
-		deployments = append(deployments, k8sCredentialProviderDeployment)
-	}
-	for _, name := range deployments {
+	for _, name := range e.gatewayDeployments(providers) {
 		if err := e.Kube.RolloutStatus(ctx, kube.KindDeployment, e.Namespace(), name, e.Cfg.RolloutTimeout); err != nil {
 			return err
 		}
@@ -581,23 +712,46 @@ func (e *Env) DeployAtenet(ctx context.Context) error {
 	return nil
 }
 
-// DeploySandboxConfig applies the SandboxConfig admission policy, then the
-// default gVisor SandboxConfig.
-func (e *Env) DeploySandboxConfig(ctx context.Context) error {
+// DeploySandboxConfig applies the SandboxConfig admission policy and the
+// default SandboxConfigs selected by sandboxClasses.
+func (e *Env) DeploySandboxConfig(ctx context.Context, sandboxClasses string) error {
 	log.Step("deploy_sandboxconfig")
+
+	gvisor, microvm, err := parseSandboxClasses(sandboxClasses)
+	if err != nil {
+		return err
+	}
+	var microvmPrep *microVMPrepared
+	if microvm {
+		microvmPrep, err = e.prepareMicroVMDeps(ctx)
+		if err != nil {
+			return err
+		}
+	}
 
 	if err := e.EnsureCRDs(ctx); err != nil {
 		return err
 	}
+	if err := e.applyInitialSandboxConfigs(ctx, gvisor); err != nil {
+		return err
+	}
+	if microvmPrep != nil {
+		return e.applyMicroVMSandboxConfig(ctx, microvmPrep)
+	}
+	return nil
+}
 
+// applyInitialSandboxConfigs applies the SandboxConfig ValidatingAdmissionPolicy
+// and, when gvisor is enabled, the cluster-wide default gVisor SandboxConfig.
+func (e *Env) applyInitialSandboxConfigs(ctx context.Context, gvisor bool) error {
 	// Enforce per-class SandboxConfig asset requirements. This is applied
-	// before any SandboxConfig so the config below is validated too.
+	// before any SandboxConfig so the configs below are validated too.
 	if err := e.Kube.ApplyPath(ctx, e.Cfg.Manifest("sandboxconfig-validation.yaml")); err != nil {
 		return err
 	}
-
-	// Install the cluster-wide default gVisor SandboxConfig that gVisor
-	// WorkerPools resolve by default unless they pin their own configRef.
+	if !gvisor {
+		return nil
+	}
 	return e.Kube.ApplyPath(ctx, e.Cfg.Manifest("sandboxconfig-gvisor.yaml"))
 }
 

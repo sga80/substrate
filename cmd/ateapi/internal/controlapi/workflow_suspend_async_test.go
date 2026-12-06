@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,6 +20,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"go.ate.dev/substrate/api/ateapi/v1"
+	"go.ate.dev/substrate/cmd/ateapi/internal/store"
 	"go.ate.dev/substrate/cmd/ateapi/internal/store/storetest"
 	"go.ate.dev/substrate/internal/apierror"
 	"go.ate.dev/substrate/internal/ateattr"
@@ -29,15 +30,11 @@ import (
 	"google.golang.org/protobuf/testing/protocmp"
 )
 
-// TestSuspendActorAsync_Finalized_WorkerGone reproduces the scenario where the
-// worker pod disappears from the DB during async suspend finalization, so the
-// node it ran on is unknown.
-//
-// Current behavior: AssignedNode is left empty, and the actor is crashed
-// instead of left SUSPENDED with a local snapshot, since a local snapshot with
-// an unknown node can never be safely resumed. The suspend fails with
-// FailedPrecondition rather than reporting the suspend as done.
-func TestSuspendActorAsync_Finalized_WorkerGone(t *testing.T) {
+// TestSuspendActorAsync_Finalized_NodeUnknown verifies that an async suspend
+// whose actor records no node crashes the actor instead of leaving it
+// SUSPENDED with a local snapshot that can never be safely resumed, and fails
+// with FailedPrecondition rather than reporting the suspend as done.
+func TestSuspendActorAsync_Finalized_NodeUnknown(t *testing.T) {
 	ctx := context.Background()
 	st := newTestPersistence(t)
 	seedSuspendTemplate(t, ctx, st, nil)
@@ -57,9 +54,8 @@ func TestSuspendActorAsync_Finalized_WorkerGone(t *testing.T) {
 			},
 		},
 	})
-	// Intentionally NOT creating the worker in store, simulates worker already gone.
 
-	if _, err := w.SuspendActor(ctx, actorRef, suspendAsync); apierror.Code(err) != codes.FailedPrecondition {
+	if _, err := w.SuspendActor(ctx, actorRef, store.Precondition{}, suspendAsync); apierror.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("Async SuspendActor error = %v, want FailedPrecondition for the actor it crashed", err)
 	}
 	if checkpoints, _ := atelet.calls(); checkpoints != 1 {
@@ -96,58 +92,6 @@ func TestSuspendActorAsync_Finalized_WorkerGone(t *testing.T) {
 	}
 }
 
-// TestSuspendActorAsync_Finalized_AlreadyCrashed verifies that if the actor was
-// crashed out-of-band while it checkpointed, and has no AssignedNode, the
-// async suspend's finalize preserves the existing Crash status and snapshots,
-// emits no duplicate crash log record, and still fails.
-func TestSuspendActorAsync_Finalized_AlreadyCrashed(t *testing.T) {
-	ctx := context.Background()
-	st := newTestPersistence(t)
-	seedSuspendTemplate(t, ctx, st, nil)
-	w, atelet := newWireCaptureWorkflow(t, st)
-	actorRef := resources.ActorRef{Atespace: "team-a", Name: "actor-1"}
-	records := crashRecords(t)
-
-	storetest.MustCreateActor(t, ctx, st, &ateapi.Actor{
-		Metadata:      &ateapi.ResourceMetadata{Atespace: actorRef.Atespace, Name: actorRef.Name},
-		ActorTemplate: suspendTestTemplateRef(),
-		Status: &ateapi.ActorStatus{
-			State:                  ateapi.ActorState_ACTOR_STATE_SUSPENDING,
-			WorkerAssignment:       wireTestAssignment(),
-			LastAssignedGeneration: 1,
-			Snapshots: []*ateapi.Snapshot{
-				newInProgressSnapshot(t, 1, ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY, "local-snap-1"),
-			},
-		},
-	})
-	originalCrash := newActorCrash(ateattr.OperationSuspend, "original crash reason")
-	updateDuringCheckpoint(t, atelet, st, actorRef, func(s *ateapi.ActorStatus) {
-		s.State = ateapi.ActorState_ACTOR_STATE_CRASHED
-		s.Crash = originalCrash
-		s.WorkerAssignment = nil
-	})
-
-	if _, err := w.SuspendActor(ctx, actorRef, suspendAsync); apierror.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("Async SuspendActor error = %v, want FailedPrecondition for a CRASHED actor", err)
-	}
-	got := mustReadActor(t, ctx, st, actorRef)
-	if got.GetStatus().GetState() != ateapi.ActorState_ACTOR_STATE_CRASHED {
-		t.Errorf("state = %v, want CRASHED", got.GetStatus().GetState())
-	}
-	if msg, want := got.GetStatus().GetCrash().GetMessage(), originalCrash.GetMessage(); msg != want {
-		t.Errorf("crash message = %q, want original %q preserved", msg, want)
-	}
-	if gotSnap := snapshotAtLatestGeneration(got.GetStatus()); gotSnap.GetUuid() != "local-snap-1" {
-		t.Errorf("in-progress local snapshot uuid = %q, want %q preserved", gotSnap.GetUuid(), "local-snap-1")
-	}
-	if got.GetStatus().GetWorkerAssignment() != nil {
-		t.Errorf("WorkerAssignment = %v, want nil", got.GetStatus().GetWorkerAssignment())
-	}
-	if len(*records) != 0 {
-		t.Errorf("got %d crash records, want 0 for an actor that was already crashed", len(*records))
-	}
-}
-
 // TestSuspendActorAsync_Finalized_KeepsCrashFromWorkerDelete verifies that a crash the
 // DeleteWorker workflow commits while the async suspend's finalize is freeing the
 // worker is kept: the finalize update is pinned to the actor version it
@@ -170,7 +114,7 @@ func TestSuspendActorAsync_Finalized_KeepsCrashFromWorkerDelete(t *testing.T) {
 	seedWireWorker(t, ctx, st, assignmentOf(created))
 
 	w, _ := newWireCaptureWorkflow(t, workerDeletedDuringReleaseStore{Interface: st})
-	_, err := w.SuspendActor(ctx, actorRef, suspendAsync)
+	_, err := w.SuspendActor(ctx, actorRef, store.Precondition{}, suspendAsync)
 	assertConcurrentCrashKept(t, ctx, st, actorRef, err, "suspend failed: "+crashMessageWorkerPodGone)
 }
 
@@ -220,7 +164,7 @@ func TestSuspendActorAsync_Finalized_RecordsFidelity(t *testing.T) {
 			})
 			seedWireWorker(t, ctx, st, assignmentOf(created))
 
-			got, err := w.SuspendActor(ctx, actorRef, suspendAsync)
+			got, err := w.SuspendActor(ctx, actorRef, store.Precondition{}, suspendAsync)
 			if err != nil {
 				t.Fatalf("SuspendActor: %v", err)
 			}
@@ -262,9 +206,9 @@ func TestSuspendActorAsync_Finalized_RecordsFidelity(t *testing.T) {
 
 // TestSuspendActorAsync_Finalized_MissingSnapshotClearsAssignment verifies that if the
 // latest generation snapshot entry, or its PENDING durable copy, is missing
-// when the async suspend finalizes, the actor transitions to CRASHED and clears
-// WorkerAssignment after releasing the worker rather than getting stuck
-// SUSPENDING, and the suspend fails.
+// when the async suspend finalizes, the actor transitions to CRASHED and
+// releases its worker rather than getting stuck SUSPENDING, and the suspend
+// fails.
 func TestSuspendActorAsync_Finalized_MissingSnapshotClearsAssignment(t *testing.T) {
 	tests := []struct {
 		name string
@@ -312,7 +256,7 @@ func TestSuspendActorAsync_Finalized_MissingSnapshotClearsAssignment(t *testing.
 			seedWireWorker(t, ctx, st, assignmentOf(created))
 			updateDuringCheckpoint(t, atelet, st, actorRef, tt.clobber)
 
-			if _, err := w.SuspendActor(ctx, actorRef, suspendAsync); apierror.Code(err) != codes.FailedPrecondition {
+			if _, err := w.SuspendActor(ctx, actorRef, store.Precondition{}, suspendAsync); apierror.Code(err) != codes.FailedPrecondition {
 				t.Fatalf("Async SuspendActor error = %v, want FailedPrecondition for the actor it crashed", err)
 			}
 			got := mustReadActor(t, ctx, st, actorRef)
@@ -380,7 +324,7 @@ func TestSuspendActorAsync_AteletPaused_DialFailureLeavesActorRetryable(t *testi
 			storetest.MustCreateActor(t, ctx, persistence, actor)
 
 			w := newMarkOnlyWorkflow(persistence)
-			_, err := w.SuspendActor(ctx, resources.ActorRef{Atespace: "team-a", Name: "actor-1"}, suspendAsync)
+			_, err := w.SuspendActor(ctx, resources.ActorRef{Atespace: "team-a", Name: "actor-1"}, store.Precondition{}, suspendAsync)
 			assertStoppedAtDial(t, err)
 
 			stored := mustReadActor(t, ctx, persistence, resources.ActorRef{Atespace: "team-a", Name: "actor-1"})
@@ -395,35 +339,6 @@ func TestSuspendActorAsync_AteletPaused_DialFailureLeavesActorRetryable(t *testi
 				t.Errorf("SnapshotUri = %q, want %q", got, tt.prevSnapshot)
 			}
 		})
-	}
-}
-
-// TestSuspendActorAsync_CrashesWhenPausingActorMissingWorkerPod verifies that a
-// suspending actor with no worker pod recorded is moved to CRASHED by the
-// corrupted-assignment check before atelet is called, and the async suspend
-// fails with FailedPrecondition.
-func TestSuspendActorAsync_CrashesWhenPausingActorMissingWorkerPod(t *testing.T) {
-	ctx := context.Background()
-	st, cleanup := storetest.SetupTestStore(t)
-	defer cleanup()
-	w := newTestActorWorkflow(t, st, "ns", "tmpl1")
-
-	seedWorkflowActor(t, ctx, st, resources.ActorRef{Atespace: "team-a", Name: "id1"}, "ns", "tmpl1", ateapi.ActorState_ACTOR_STATE_SUSPENDING, withPauseInProgress(t))
-
-	_, err := w.SuspendActor(ctx, resources.ActorRef{Atespace: "team-a", Name: "id1"}, suspendAsync)
-	if got := apierror.Code(err); got != codes.FailedPrecondition {
-		t.Fatalf("apierror.Code(err) = %v, want %v (err: %v)", got, codes.FailedPrecondition, err)
-	}
-
-	got, err := st.GetActor(ctx, resources.ActorRef{Atespace: "team-a", Name: "id1"})
-	if err != nil {
-		t.Fatalf("GetActor failed: %v", err)
-	}
-	if got.GetStatus().GetState() != ateapi.ActorState_ACTOR_STATE_CRASHED {
-		t.Errorf("stored state = %v, want %v", got.GetStatus().GetState(), ateapi.ActorState_ACTOR_STATE_CRASHED)
-	}
-	if msg, want := got.GetStatus().GetCrash().GetMessage(), "suspend failed: "+crashMessageWorkerAssignmentMissing; msg != want {
-		t.Errorf("crash message = %q, want %q", msg, want)
 	}
 }
 
@@ -464,7 +379,7 @@ func TestSuspendActorAsync_AteletPaused_ForwardsPreferredFidelity(t *testing.T) 
 				},
 			})
 
-			if _, err := w.SuspendActor(ctx, actorRef, suspendAsync); err != nil {
+			if _, err := w.SuspendActor(ctx, actorRef, store.Precondition{}, suspendAsync); err != nil {
 				t.Fatalf("SuspendActor: %v", err)
 			}
 			req := atelet.checkpointRequest()

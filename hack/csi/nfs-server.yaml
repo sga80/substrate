@@ -1,4 +1,4 @@
-# Copyright 2026 Google LLC
+# Copyright 2026 The Agent Substrate Authors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# The NFS server backing the csi-nfs-sc StorageClass on Kind. Development only.
+# The NFS server backing the csi-nfs ExternalVolumeClass on Kind. Development only.
 ---
 kind: Service
 apiVersion: v1

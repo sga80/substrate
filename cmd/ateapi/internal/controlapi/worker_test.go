@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -25,6 +25,7 @@ import (
 	"go.ate.dev/substrate/cmd/ateapi/internal/store"
 	"go.ate.dev/substrate/cmd/ateapi/internal/store/storetest"
 	"go.ate.dev/substrate/internal/apierror"
+	"go.ate.dev/substrate/internal/resources"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/testing/protocmp"
@@ -71,8 +72,8 @@ func newWorkerAPIService(t *testing.T) (*RPCService, store.Interface) {
 	t.Helper()
 	persistence, cleanup := storetest.SetupTestStore(t)
 	t.Cleanup(cleanup)
-	impl := newServiceImpl(persistence, nil)
-	return &RPCService{impl: impl, workerWorkflow: NewWorkerWorkflow(persistence, newNodeAteletDialer(t, &capturingTerminator{}))}, persistence
+	impl := newServiceImpl(persistence, testGates)
+	return &RPCService{gates: testGates, impl: impl, workerWorkflow: NewWorkerWorkflow(persistence, newNodeAteletDialer(t, &capturingTerminator{}), testGates)}, persistence
 }
 
 // seedAPIWorker registers a worker directly through the store and returns it as
@@ -95,13 +96,11 @@ func seedAPIWorker(t *testing.T, ctx context.Context, persistence store.Interfac
 	return created
 }
 
-// assignAPIWorker binds an Actor to a worker the way the resume workflow does:
-// in-process, through the store. There is no AssignWorker RPC to go through.
+// assignAPIWorker books an assignment of actorUID on a worker, leaving the
+// Actor, if any, as the test seeded it.
 func assignAPIWorker(t *testing.T, ctx context.Context, persistence store.Interface, name, actorUID string) *ateapi.Worker {
 	t.Helper()
-	if err := persistence.BindActorToWorker(ctx, name, newAPIAssignment(actorUID), nil); err != nil {
-		t.Fatalf("assigning worker %s: %v", name, err)
-	}
+	storetest.MustSeedAssignment(t, ctx, persistence, name, newAPIAssignment(actorUID))
 	assigned, err := persistence.GetWorker(ctx, name)
 	if err != nil {
 		t.Fatalf("re-reading worker %s after assigning: %v", name, err)
@@ -544,24 +543,6 @@ func TestDeleteWorker_Absent(t *testing.T) {
 	}
 }
 
-// An assigned worker deletes like any other: the delete does not cascade, and
-// an Actor pointing at a Worker that is gone is an expected steady state.
-func TestDeleteWorker_AssignedWorkerDeletesAnyway(t *testing.T) {
-	ctx := context.Background()
-	svc, persistence := newWorkerAPIService(t)
-	seedAPIWorker(t, ctx, persistence, validWorker(apiWorkerName))
-	assignAPIWorker(t, ctx, persistence, apiWorkerName, "actor-uid-1")
-
-	got, err := svc.DeleteWorker(ctx, &ateapi.DeleteWorkerRequest{Worker: workerRef(apiWorkerName)})
-	if err != nil {
-		t.Fatalf("DeleteWorker() failed: %v", err)
-	}
-	// The record carries the total, not the assignments themselves.
-	if n := got.GetStatus().GetAllocated().GetActors(); n != 1 {
-		t.Errorf("deleted worker hosted %d actors, want the 1 it was holding", n)
-	}
-}
-
 func TestDeleteWorker_Preconditions(t *testing.T) {
 	ctx := context.Background()
 	svc, persistence := newWorkerAPIService(t)
@@ -802,7 +783,7 @@ func TestServiceImplUpdateWorker_ImmutableFields(t *testing.T) {
 	ctx := context.Background()
 	persistence, cleanup := storetest.SetupTestStore(t)
 	defer cleanup()
-	impl := newServiceImpl(persistence, nil)
+	impl := newServiceImpl(persistence, testGates)
 
 	// Every case below is rejected, so nothing writes and this stays the
 	// current incarnation for all of them.
@@ -838,6 +819,77 @@ func TestServiceImplUpdateWorker_ImmutableFields(t *testing.T) {
 			}
 			if got.GetMetadata().GetVersion() != 1 {
 				t.Errorf("rejected mutation bumped the version to %d, want 1", got.GetMetadata().GetVersion())
+			}
+		})
+	}
+}
+
+// TestServiceImplAssignmentWrites_ValidateActor checks that binding and
+// releasing validate the Actor they write, as UpdateActor does, and that a
+// rejected write changes neither the Actor nor the assignment.
+func TestServiceImplAssignmentWrites_ValidateActor(t *testing.T) {
+	// invalid names a worker but none of the fields an assignment requires.
+	invalid := &ateapi.WorkerAssignment{Worker: &ateapi.ObjectRef{Name: apiWorkerName}}
+	for _, tc := range []struct {
+		name string
+		// bound seeds the Actor RESUMING on the worker, as a bind leaves it.
+		bound bool
+		write func(ctx context.Context, impl *ServiceImpl, actor *ateapi.Actor) error
+	}{
+		{
+			name: "bind",
+			write: func(ctx context.Context, impl *ServiceImpl, actor *ateapi.Actor) error {
+				_, err := impl.BindActorToWorker(ctx, apiWorkerName, assignmentOf(actor), nil, resources.ActorRefFromActor(actor), store.PreconditionFrom(actor), func(a *ateapi.Actor) error {
+					a.Status.State = ateapi.ActorState_ACTOR_STATE_RESUMING
+					a.Status.WorkerAssignment = invalid
+					return nil
+				})
+				return err
+			},
+		},
+		{
+			name:  "release",
+			bound: true,
+			write: func(ctx context.Context, impl *ServiceImpl, actor *ateapi.Actor) error {
+				_, err := impl.UpdateActorAndRelease(ctx, resources.ActorRefFromActor(actor), store.PreconditionFrom(actor), func(a *ateapi.Actor) error {
+					a.Status.State = ateapi.ActorState_ACTOR_STATE_CRASHED
+					a.Status.WorkerAssignment = invalid
+					return nil
+				})
+				return err
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			persistence, cleanup := storetest.SetupTestStore(t)
+			defer cleanup()
+			impl := newServiceImpl(persistence, testGates)
+			seedAPIWorker(t, ctx, persistence, validWorker(apiWorkerName))
+			actor := storetest.MustCreateActor(t, ctx, persistence, &ateapi.Actor{
+				Metadata:      &ateapi.ResourceMetadata{Atespace: "team-a", Name: "actor-1"},
+				ActorTemplate: &ateapi.ObjectRef{Atespace: "team-a", Name: "tmpl-1"},
+				Status:        &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_SUSPENDED},
+			})
+			if tc.bound {
+				actor = mustUpdateActorStatus(t, ctx, persistence, actor, func(s *ateapi.ActorStatus) {
+					s.State = ateapi.ActorState_ACTOR_STATE_RESUMING
+					s.WorkerAssignment = wireTestAssignment()
+					s.AssignedNode = s.GetWorkerAssignment().GetNodeName()
+				})
+				storetest.MustSeedAssignment(t, ctx, persistence, apiWorkerName, assignmentOf(actor))
+			}
+
+			if got := apierror.Code(tc.write(ctx, impl, actor)); got != codes.InvalidArgument {
+				t.Fatalf("writing an invalid worker assignment returned %v, want %v", got, codes.InvalidArgument)
+			}
+			stored := mustReadActor(t, ctx, persistence, resources.ActorRefFromActor(actor))
+			if got, want := stored.GetMetadata().GetVersion(), actor.GetMetadata().GetVersion(); got != want {
+				t.Errorf("actor version = %d after the rejected write, want %d", got, want)
+			}
+			_, err := persistence.GetWorkerAssignment(ctx, apiWorkerName, actor.GetMetadata().GetUid())
+			if held := err == nil; held != tc.bound {
+				t.Errorf("worker holds the assignment = %v (err %v), want %v", held, err, tc.bound)
 			}
 		})
 	}
@@ -891,5 +943,37 @@ func TestCreateWorker_HoldsNoCapacityUntilReported(t *testing.T) {
 	}
 	if capacity := got.GetStatus().GetCapacity(); capacity != nil {
 		t.Errorf("a request carrying a ceiling set capacity to %v, want none", capacity)
+	}
+}
+
+// TestMarkWorkerForDeletion checks that ServiceImpl validates the Worker a
+// mark-for-deletion writes, as it does for an update.
+func TestMarkWorkerForDeletion(t *testing.T) {
+	ctx := context.Background()
+	_, persistence := newWorkerAPIService(t)
+	impl := newServiceImpl(persistence, testGates)
+	worker := seedAPIWorker(t, ctx, persistence, validWorker(apiWorkerName))
+	precondition := store.PreconditionFrom(worker)
+
+	if _, err := impl.MarkWorkerForDeletion(ctx, apiWorkerName, precondition, func(toUpdate *ateapi.Worker) error {
+		toUpdate.WorkerPod = "worker-pod-2"
+		return nil
+	}); apierror.Code(err) != codes.InvalidArgument {
+		t.Errorf("MarkWorkerForDeletion changing worker_pod: error = %v, want code InvalidArgument", err)
+	}
+
+	marked, err := impl.MarkWorkerForDeletion(ctx, apiWorkerName, precondition, func(toUpdate *ateapi.Worker) error {
+		toUpdate.Status.State = ateapi.WorkerState_WORKER_STATE_DRAINING
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("MarkWorkerForDeletion failed: %v", err)
+	}
+	if marked.GetMetadata().GetDeleteTime() == nil || marked.GetStatus().GetState() != ateapi.WorkerState_WORKER_STATE_DRAINING {
+		t.Errorf("marked worker = %v, want delete_time set and state DRAINING", marked)
+	}
+
+	if _, err := impl.MarkWorkerForDeletion(ctx, apiWorkerName, store.PreconditionFrom(marked), nil); err != nil {
+		t.Errorf("MarkWorkerForDeletion with a nil mutate failed: %v", err)
 	}
 }

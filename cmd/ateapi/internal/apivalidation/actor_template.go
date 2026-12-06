@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,7 +16,6 @@ package apivalidation
 
 import (
 	"context"
-	"fmt"
 
 	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/internal/preview"
@@ -26,33 +25,33 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation/field"
 )
 
-func ValidateCreateActorTemplateRequest(ctx context.Context, req *ateapi.CreateActorTemplateRequest) field.ErrorList {
+func ValidateCreateActorTemplateRequest(ctx context.Context, gates *preview.Gates, req *ateapi.CreateActorTemplateRequest) field.ErrorList {
 	// Call the generated validation.
-	op := MakeCreateOp(ctx)
+	op := MakeCreateOp(ctx, gates)
 	return Validate_CreateActorTemplateRequest(ctx, op, nil, req, nil)
 }
 
-func ValidateGetActorTemplateRequest(ctx context.Context, req *ateapi.GetActorTemplateRequest) field.ErrorList {
+func ValidateGetActorTemplateRequest(ctx context.Context, gates *preview.Gates, req *ateapi.GetActorTemplateRequest) field.ErrorList {
 	// Call the generated validation.
-	op := MakeCreateOp(ctx)
+	op := MakeCreateOp(ctx, gates)
 	return Validate_GetActorTemplateRequest(ctx, op, nil, req, nil)
 }
 
-func ValidateListActorTemplatesRequest(ctx context.Context, req *ateapi.ListActorTemplatesRequest) field.ErrorList {
+func ValidateListActorTemplatesRequest(ctx context.Context, gates *preview.Gates, req *ateapi.ListActorTemplatesRequest) field.ErrorList {
 	// Call the generated validation.
-	op := MakeCreateOp(ctx)
+	op := MakeCreateOp(ctx, gates)
 	return Validate_ListActorTemplatesRequest(ctx, op, nil, req, nil)
 }
 
-func ValidateDeleteActorTemplateRequest(ctx context.Context, req *ateapi.DeleteActorTemplateRequest) field.ErrorList {
+func ValidateDeleteActorTemplateRequest(ctx context.Context, gates *preview.Gates, req *ateapi.DeleteActorTemplateRequest) field.ErrorList {
 	// Call the generated validation.
-	op := MakeCreateOp(ctx)
+	op := MakeCreateOp(ctx, gates)
 	return Validate_DeleteActorTemplateRequest(ctx, op, nil, req, nil)
 }
 
-func ValidateActorTemplateUpdate(ctx context.Context, fldPath *field.Path, newVal, oldVal *ateapi.ActorTemplate) field.ErrorList {
+func ValidateActorTemplateUpdate(ctx context.Context, gates *preview.Gates, fldPath *field.Path, newVal, oldVal *ateapi.ActorTemplate) field.ErrorList {
 	// Call the generated validation.
-	op := MakeUpdateOp(ctx)
+	op := MakeUpdateOp(ctx, gates)
 	return Validate_ActorTemplate(ctx, op, fldPath, newVal, oldVal)
 }
 
@@ -81,23 +80,6 @@ func ValidateCustom_CreateActorTemplateRequest_ActorTemplate(_ context.Context, 
 		}
 	}
 	return errs
-}
-
-// ValidateCustom_ActorTemplate_Resources requires both a cpu and a memory
-// limit, which the scheduler books against worker capacity.
-func ValidateCustom_ActorTemplate_Resources(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ *ateapi.ResourceRequirements) field.ErrorList {
-	var errs field.ErrorList
-	if value.GetLimits().GetCpuMillicores() == 0 {
-		errs = append(errs, field.Required(fldPath.Child("limits", "cpu_millicores"), ""))
-	}
-	if value.GetLimits().GetMemoryBytes() == 0 {
-		errs = append(errs, field.Required(fldPath.Child("limits", "memory_bytes"), ""))
-	}
-	return errs
-}
-
-func ValidateCustom_HttpGetAction_Path(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ *string) field.ErrorList {
-	return resources.ValidateHTTPGetPath(fldPath, *value)
 }
 
 func ValidateCustom_VolumeMount_MountPath(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ *string) field.ErrorList {
@@ -165,34 +147,24 @@ func ValidateCustom_Container_Image(_ context.Context, _ operation.Operation, fl
 	return resources.ValidatePinnedImage(fldPath, *value)
 }
 
-// ValidateCustom_SnapshotConfig_StorageLocation ensures an
-// ActorTemplate's snapshotConfig.location is a well-formed
-// URI with a bucket, so a bad location fails fast.
-//
-// The field is ignored while the PerTemplateSnapshotLocation gate is off, so a
-// declarative ifDisabled=forbidden would reject the templates that set it
-// on servers without the gate. Instead, with the gate on, a request that
-// did not opt in to preview features is forbidden from setting it.
-func ValidateCustom_SnapshotConfig_StorageLocation(ctx context.Context, _ operation.Operation, fldPath *field.Path, value, _ *string) field.ErrorList {
-	if preview.IsEnabled(preview.GatePerTemplateSnapshotLocation) && preview.IsOptedOut(ctx) {
-		return field.ErrorList{field.Forbidden(fldPath, fmt.Sprintf(
-			"requires a client that opts in to preview features (kubectl ate --preview, or the %s header) while the %s preview gate is enabled",
-			preview.Header, preview.GatePerTemplateSnapshotLocation))}
-	}
+// ValidateCustom_SnapshotConfig_StorageLocation checks an ActorTemplate's
+// snapshotConfig.storageLocation with resources.ValidateSnapshotLocation, so a
+// bad location fails fast, and with resources.ValidateGCSLocationLength, so
+// actors under it get locally minted tokens.
+func ValidateCustom_SnapshotConfig_StorageLocation(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ *string) field.ErrorList {
 	if err := resources.ValidateSnapshotLocation(*value); err != nil {
+		return field.ErrorList{field.Invalid(fldPath, *value, err.Error())}
+	}
+	if err := resources.ValidateGCSLocationLength(*value); err != nil {
 		return field.ErrorList{field.Invalid(fldPath, *value, err.Error())}
 	}
 	return nil
 }
 
-func ValidateCustom_EnvVar_Name(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ *string) field.ErrorList {
-	return resources.ValidateEnvVarName(fldPath, *value)
-}
-
 func ValidateCustom_Capabilities_Add(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ []string) field.ErrorList {
-	return resources.ValidateCapabilities(fldPath, value, false)
+	return resources.ValidateAddCapabilities(fldPath, value)
 }
 
 func ValidateCustom_Capabilities_Drop(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ []string) field.ErrorList {
-	return resources.ValidateCapabilities(fldPath, value, true)
+	return resources.ValidateDropCapabilities(fldPath, value)
 }

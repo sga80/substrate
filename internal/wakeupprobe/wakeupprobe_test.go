@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -54,6 +54,12 @@ func TestURL(t *testing.T) {
 			probe:   &ateworkerpb.WakeupProbe{HttpGet: &ateworkerpb.HttpGetAction{Path: "ready", Port: 80}},
 			actorIP: "10.0.0.1",
 			want:    "http://10.0.0.1:80/ready",
+		},
+		{
+			name:    "escaped path",
+			probe:   &ateworkerpb.WakeupProbe{HttpGet: &ateworkerpb.HttpGetAction{Path: "/ready%20now", Port: 80}},
+			actorIP: "169.254.17.2",
+			want:    "http://169.254.17.2:80/ready%20now",
 		},
 		{
 			name:    "missing httpGet",

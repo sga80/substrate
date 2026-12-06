@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -51,8 +51,6 @@ func (f *genericInformer) Lister() cache.GenericLister {
 func (f *sharedInformerFactory) ForResource(resource schema.GroupVersionResource) (GenericInformer, error) {
 	switch resource {
 	// Group=ate, Version=v1
-	case v1.SchemeGroupVersion.WithResource("csidriverconfigs"):
-		return &genericInformer{resource: resource.GroupResource(), informer: f.Ate().V1().CSIDriverConfigs().Informer()}, nil
 	case v1.SchemeGroupVersion.WithResource("sandboxconfigs"):
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Ate().V1().SandboxConfigs().Informer()}, nil
 	case v1.SchemeGroupVersion.WithResource("workerpools"):

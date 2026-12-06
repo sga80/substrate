@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -63,14 +63,14 @@ func run(ctx context.Context, cfg config) error {
 		return fmt.Errorf("building minter: %w", err)
 	}
 
-	lis, err := listen(cfg.UDSPath)
+	lis, err := Listen(cfg.UDSPath)
 	if err != nil {
 		return err
 	}
 	defer lis.Close()
 
 	grpcServer := grpc.NewServer()
-	secretservice.RegisterSecretDiscoveryServiceServer(grpcServer, newServer(m, serverOptions{
+	secretservice.RegisterSecretDiscoveryServiceServer(grpcServer, NewServer(m, ServerOptions{
 		Logger: logger,
 	}))
 

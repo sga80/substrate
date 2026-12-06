@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -35,8 +35,12 @@ const (
 	kindActor         resourceKind = "actor"
 	kindActorTemplate resourceKind = "actor-template"
 	kindTag           resourceKind = "tag"
+	kindExternalVol   resourceKind = "external-volume"
 	kindWorker        resourceKind = "worker"
 	kindWorkerAssign  resourceKind = "worker-assignment"
+	kindCSIDriver     resourceKind = "csi-driver"
+
+	kindExternalVolumeClass resourceKind = "external-volume-class"
 )
 
 // pageToken is PostgreSQL's opaque keyset page token. It carries no database

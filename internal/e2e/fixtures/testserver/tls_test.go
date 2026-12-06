@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -27,7 +27,7 @@ func TestTLSConfigurationRejectsIncompleteOrUnreadableCredentials(t *testing.T) 
 	} {
 		t.Run(name, func(t *testing.T) {
 			server := &http.Server{}
-			if err := configureTLSServer(server, paths[0], paths[1]); err == nil {
+			if err := configureTLSServer(server, paths[0], paths[1], httpNextProtos); err == nil {
 				t.Fatal("configureTLSServer succeeded, want error")
 			}
 		})

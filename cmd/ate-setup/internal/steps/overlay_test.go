@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,7 +16,13 @@ package steps
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
+	"math/big"
 	"os"
 	"reflect"
 	"slices"
@@ -57,14 +63,16 @@ func TestPatchAtenetEgressInject(t *testing.T) {
 		t.Fatalf("reading egress manifest: %v", err)
 	}
 
+	k8s := config.CredentialProvider{Name: config.K8sCredentialProviderName, Address: config.K8sCredentialProviderAddress}
+	vault := config.CredentialProvider{Name: "vault.example.com", Address: "vault.ate-system.svc:8200"}
 	for _, tc := range []struct {
-		name     string
-		provider config.CredentialProvider
-		want     []string
+		name      string
+		providers []config.CredentialProvider
+		want      []string
 	}{
 		{
-			name:     "kubernetes",
-			provider: config.CredentialProvider{Name: config.K8sCredentialProviderName, Address: config.K8sCredentialProviderAddress},
+			name:      "kubernetes",
+			providers: []config.CredentialProvider{k8s},
 			want: []string{
 				"--credential-provider-name=k8s.io",
 				"--credential-provider-address=k8s-credential-provider.ate-system.svc:50051",
@@ -74,18 +82,31 @@ func TestPatchAtenetEgressInject(t *testing.T) {
 			},
 		},
 		{
-			name:     "another provider",
-			provider: config.CredentialProvider{Name: "vault.example.com", Address: "vault.ate-system.svc:8200"},
+			name:      "another provider",
+			providers: []config.CredentialProvider{vault},
 			want: []string{
 				"--credential-provider-name=vault.example.com",
 				"--credential-provider-address=vault.ate-system.svc:8200",
 				"--credential-provider-server-name=vault.ate-system.svc",
 			},
 		},
+		{
+			name:      "several providers",
+			providers: []config.CredentialProvider{k8s, vault},
+			want: []string{
+				"--credential-provider-name=k8s.io",
+				"--credential-provider-address=k8s-credential-provider.ate-system.svc:50051",
+				"--credential-provider-server-name=k8s-credential-provider.ate-system.svc",
+				"--credential-provider-name=vault.example.com",
+				"--credential-provider-address=vault.ate-system.svc:8200",
+				"--credential-provider-server-name=vault.ate-system.svc",
+				"--credential-provider-ca-file=",
+			},
+		},
 		{name: "off"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			patched, err := env.patchAtenetEgressInject(raw, tc.provider)
+			patched, err := env.patchAtenetEgressInject(raw, tc.providers)
 			if err != nil {
 				t.Fatalf("patchAtenetEgressInject failed: %v", err)
 			}
@@ -94,12 +115,16 @@ func TestPatchAtenetEgressInject(t *testing.T) {
 					t.Errorf("patched manifest still contains an unreplaced marker: %q", line)
 				}
 			}
+			// The gateway pairs the repeated flags up by position.
+			rest := string(patched)
 			for _, want := range tc.want {
-				if !strings.Contains(string(patched), want) {
-					t.Errorf("patched manifest is missing spliced flag %q", want)
+				i := strings.Index(rest, want)
+				if i < 0 {
+					t.Fatalf("patched manifest is missing spliced flag %q, or has it out of order", want)
 				}
+				rest = rest[i+len(want):]
 			}
-			if !tc.provider.Enabled() && strings.Contains(string(patched), "- --credential-provider-") {
+			if len(tc.providers) == 0 && strings.Contains(string(patched), "- --credential-provider-") {
 				t.Error("patched manifest carries provider flags with injection off")
 			}
 			assertEgressManifestParses(t, patched)
@@ -108,7 +133,7 @@ func TestPatchAtenetEgressInject(t *testing.T) {
 
 	// The marker is what the splice keys on; a manifest without it is a
 	// broken install, not a silent no-op.
-	if _, err := env.patchAtenetEgressInject([]byte("kind: ConfigMap\n"), config.CredentialProvider{}); err == nil {
+	if _, err := env.patchAtenetEgressInject([]byte("kind: ConfigMap\n"), nil); err == nil {
 		t.Error("patchAtenetEgressInject accepted a manifest without the marker")
 	}
 }
@@ -770,7 +795,7 @@ func TestRenderFakeDataPlane(t *testing.T) {
 
 // Under --e2e-tuning every path that applies atelet appends the e2e tuning
 // flags without dropping the overlay's own args, and a non-e2e kind render
-// keeps atelet on its default snapshot upload delay.
+// keeps atelet on its default snapshot delays.
 func TestRenderE2ETuning(t *testing.T) {
 	root := repoRoot(t)
 	const ateletDS = "atelet"
@@ -786,41 +811,41 @@ func TestRenderE2ETuning(t *testing.T) {
 			cfg:        config.Config{Router: config.RouterEnvoy},
 			path:       func(e *Env) string { return e.Cfg.Path(SystemOverlay(e.Cfg)) },
 			wantAtelet: true,
-			wantArgs:   []string{"--grpc-server-cred-bundle=/run/podidentity.podcert.ate.dev/credential-bundle.pem", "--snapshot-upload-delay=2s"},
+			wantArgs:   []string{"--grpc-server-cred-bundle=/run/podidentity.podcert.ate.dev/credential-bundle.pem", "--snapshot-upload-delay=2s", "--snapshot-detach-delay=30s"},
 		},
 		{
 			name:       "kind bundle",
 			cfg:        config.Config{Router: config.RouterEnvoy, Kind: true},
 			path:       func(e *Env) string { return e.Cfg.Path(SystemOverlay(e.Cfg)) },
 			wantAtelet: true,
-			wantArgs:   []string{"--localhost-registry-replacement=kind-registry:5000", "--log-level=debug", "--snapshot-upload-delay=2s"},
+			wantArgs:   []string{"--localhost-registry-replacement=kind-registry:5000", "--log-level=debug", "--snapshot-upload-delay=2s", "--snapshot-detach-delay=30s"},
 		},
 		{
 			name:       "agentgateway bundle",
 			cfg:        config.Config{Router: config.RouterAgentgateway},
 			path:       func(e *Env) string { return e.Cfg.Path(SystemOverlay(e.Cfg)) },
 			wantAtelet: true,
-			wantArgs:   []string{"--grpc-server-cred-bundle=/run/podidentity.podcert.ate.dev/credential-bundle.pem", "--snapshot-upload-delay=2s"},
+			wantArgs:   []string{"--grpc-server-cred-bundle=/run/podidentity.podcert.ate.dev/credential-bundle.pem", "--snapshot-upload-delay=2s", "--snapshot-detach-delay=30s"},
 		},
 		{
 			name:       "kind agentgateway bundle",
 			cfg:        config.Config{Router: config.RouterAgentgateway, Kind: true},
 			path:       func(e *Env) string { return e.Cfg.Path(SystemOverlay(e.Cfg)) },
 			wantAtelet: true,
-			wantArgs:   []string{"--localhost-registry-replacement=kind-registry:5000", "--log-level=debug", "--snapshot-upload-delay=2s"},
+			wantArgs:   []string{"--localhost-registry-replacement=kind-registry:5000", "--log-level=debug", "--snapshot-upload-delay=2s", "--snapshot-detach-delay=30s"},
 		},
 		{
 			name:       "atelet file",
 			path:       func(e *Env) string { return e.Cfg.Manifest("atelet.yaml") },
 			wantAtelet: true,
-			wantArgs:   []string{"--grpc-server-cred-bundle=/run/podidentity.podcert.ate.dev/credential-bundle.pem", "--snapshot-upload-delay=2s"},
+			wantArgs:   []string{"--grpc-server-cred-bundle=/run/podidentity.podcert.ate.dev/credential-bundle.pem", "--snapshot-upload-delay=2s", "--snapshot-detach-delay=30s"},
 		},
 		{
 			name:       "kind atelet overlay",
 			cfg:        config.Config{Kind: true},
 			path:       func(e *Env) string { return e.ateletManifestPath() },
 			wantAtelet: true,
-			wantArgs:   []string{"--localhost-registry-replacement=kind-registry:5000", "--log-level=debug", "--snapshot-upload-delay=2s"},
+			wantArgs:   []string{"--localhost-registry-replacement=kind-registry:5000", "--log-level=debug", "--snapshot-upload-delay=2s", "--snapshot-detach-delay=30s"},
 		},
 		{
 			name: "api server file without atelet",
@@ -854,7 +879,7 @@ func TestRenderE2ETuning(t *testing.T) {
 		})
 	}
 
-	t.Run("kind without e2e-tuning omits snapshot-upload-delay", func(t *testing.T) {
+	t.Run("kind without e2e-tuning omits snapshot delays", func(t *testing.T) {
 		e := &Env{Cfg: &config.Config{Root: root, Kind: true}}
 		rendered, err := e.render(e.ateletManifestPath())
 		if err != nil {
@@ -866,7 +891,7 @@ func TestRenderE2ETuning(t *testing.T) {
 			t.Errorf("kind atelet args = %v, missing --log-level=debug", args)
 		}
 		for _, arg := range args {
-			if strings.HasPrefix(arg, "--snapshot-upload-delay") {
+			if strings.HasPrefix(arg, "--snapshot-upload-delay") || strings.HasPrefix(arg, "--snapshot-detach-delay") {
 				t.Errorf("kind atelet without --e2e-tuning carries %q in args %v", arg, args)
 			}
 		}
@@ -986,7 +1011,7 @@ func TestRenderAgentgatewayStaticMTLS(t *testing.T) {
 		{
 			name: "egress redeploy",
 			render: func(e *Env) ([]byte, error) {
-				return e.renderAtenetEgressManifest(t.Context(), config.CredentialProvider{})
+				return e.renderAtenetEgressManifest(t.Context(), nil)
 			},
 		},
 	} {
@@ -1231,13 +1256,16 @@ func TestAgentgatewayEgressOverlay(t *testing.T) {
 }
 
 func TestRenderAgentgatewayCredentialProvider(t *testing.T) {
+	k8s := config.CredentialProvider{Name: config.K8sCredentialProviderName, Address: config.K8sCredentialProviderAddress}
+	vault := config.CredentialProvider{Name: "vault.example.com", Address: "vault.ate-system.svc:8200"}
 	for _, tc := range []struct {
-		name     string
-		provider config.CredentialProvider
+		name      string
+		providers []config.CredentialProvider
 	}{
 		{name: "disabled"},
-		{name: "kubernetes", provider: config.CredentialProvider{Name: config.K8sCredentialProviderName, Address: config.K8sCredentialProviderAddress}},
-		{name: "custom", provider: config.CredentialProvider{Name: "vault.example.com", Address: "vault.ate-system.svc:8200"}},
+		{name: "kubernetes", providers: []config.CredentialProvider{k8s}},
+		{name: "custom", providers: []config.CredentialProvider{vault}},
+		{name: "several providers", providers: []config.CredentialProvider{k8s, vault}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			src := images.Source{Repo: "example.com/substrate", Tag: "v1.2.3"}
@@ -1252,7 +1280,7 @@ func TestRenderAgentgatewayCredentialProvider(t *testing.T) {
 					return "sha256:" + strings.Repeat("2", 64), nil
 				}),
 			}
-			built, err := e.renderAtenetEgressManifest(t.Context(), tc.provider)
+			built, err := e.renderAtenetEgressManifest(t.Context(), tc.providers)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1296,24 +1324,27 @@ func TestRenderAgentgatewayCredentialProvider(t *testing.T) {
 					if err := policy.YNode().Decode(&got); err != nil {
 						t.Fatal(err)
 					}
-					if !tc.provider.Enabled() {
+					if len(tc.providers) == 0 {
 						if len(got.Providers) != 0 {
 							t.Errorf("%s unexpectedly has credential providers: %v", protocol, got.Providers)
 						}
 						continue
 					}
-					want := []map[string]any{{
-						"uriAuthority": tc.provider.Name,
-						"target": map[string]any{
-							"host": tc.provider.Address,
-							"policies": map[string]any{"backendTLS": map[string]any{
-								"hostname": tc.provider.ServerName(),
-								"cert":     "/run/podidentity.podcert.ate.dev/credential-bundle.pem",
-								"key":      "/run/podidentity.podcert.ate.dev/credential-bundle.pem",
-								"root":     "/run/servicedns-ca/trust-bundle.pem",
-							}},
-						},
-					}}
+					var want []map[string]any
+					for _, p := range tc.providers {
+						want = append(want, map[string]any{
+							"uriAuthority": p.Name,
+							"target": map[string]any{
+								"host": p.Address,
+								"policies": map[string]any{"backendTLS": map[string]any{
+									"hostname": p.ServerName(),
+									"cert":     "/run/podidentity.podcert.ate.dev/credential-bundle.pem",
+									"key":      "/run/podidentity.podcert.ate.dev/credential-bundle.pem",
+									"root":     "/run/servicedns-ca/trust-bundle.pem",
+								}},
+							},
+						})
+					}
 					if !reflect.DeepEqual(got.Providers, want) {
 						t.Errorf("credential providers = %v, want %v", got.Providers, want)
 					}
@@ -1328,7 +1359,7 @@ func TestRenderAgentgatewayCredentialProvider(t *testing.T) {
 
 func TestPatchAgentgatewayCredentialProviderRequiresOneMarker(t *testing.T) {
 	for _, raw := range []string{"", "#ATE_AGENTGATEWAY_CREDENTIAL_PROVIDERS\n#ATE_AGENTGATEWAY_CREDENTIAL_PROVIDERS\n"} {
-		if _, err := patchAgentgatewayEgressInject([]byte(raw), config.CredentialProvider{}); err == nil {
+		if _, err := patchAgentgatewayEgressInject([]byte(raw), nil); err == nil {
 			t.Errorf("accepted a manifest without exactly one marker: %q", raw)
 		}
 	}
@@ -1402,9 +1433,21 @@ func TestApplyOtelEndpointOverride(t *testing.T) {
 				Name:      "atelet",
 			},
 		}
+		egress := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: NamespaceAteSystem,
+				Name:      "atenet-egress",
+			},
+		}
+		provider := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: NamespaceAteSystem,
+				Name:      k8sCredentialProviderDeployment,
+			},
+		}
 		e := &Env{
 			Cfg:  &config.Config{OtlpEndpoint: endpoint},
-			Kube: fakeKube(t, otelConfig("http://default:4317"), apiServerDeployment(), atelet),
+			Kube: fakeKube(t, otelConfig("http://default:4317"), apiServerDeployment(), egress, atelet, provider),
 		}
 
 		if err := e.applyOtelEndpointOverride(t.Context()); err != nil {
@@ -1419,6 +1462,12 @@ func TestApplyOtelEndpointOverride(t *testing.T) {
 		// component has only that component, which is not an error.
 		if !restartedAt(t, e, "deployment", "ate-api-server") {
 			t.Error("ate-api-server was not restarted")
+		}
+		if !restartedAt(t, e, "deployment", "atenet-egress") {
+			t.Error("atenet-egress was not restarted")
+		}
+		if !restartedAt(t, e, "deployment", k8sCredentialProviderDeployment) {
+			t.Errorf("%s was not restarted", k8sCredentialProviderDeployment)
 		}
 		if !restartedAt(t, e, "daemonset", "atelet") {
 			t.Error("the atelet DaemonSet was not restarted")
@@ -1450,7 +1499,7 @@ func TestRenderAtenetEgressManifestPrebuilt(t *testing.T) {
 	}{
 		{
 			name:   "egress",
-			render: func() ([]byte, error) { return e.renderAtenetEgressManifest(t.Context(), config.CredentialProvider{}) },
+			render: func() ([]byte, error) { return e.renderAtenetEgressManifest(t.Context(), nil) },
 		},
 		{
 			name:   "router",
@@ -1478,6 +1527,80 @@ func TestRenderAtenetEgressManifestPrebuilt(t *testing.T) {
 	}
 	if !slices.Contains(looked, "example.com/substrate/envoy-dataplane:v1.2.3") {
 		t.Errorf("registry lookups = %v, want one for envoy-dataplane", looked)
+	}
+}
+
+// Each render drops a skipped gateway itself, before it resolves images, so
+// the deploy applies no object of that gateway and asks for no image of it.
+func TestRenderSkippedGateways(t *testing.T) {
+	src := images.Source{Repo: "example.com/substrate", Tag: "v1.2.3"}
+	system := func(e *Env) ([]byte, error) { return e.renderSystemManifests(t.Context()) }
+	for _, tc := range []struct {
+		name         string
+		dataplane    string
+		noRouter     bool
+		noEgress     bool
+		render       func(*Env) ([]byte, error)
+		wantNoLookup []string
+	}{
+		{
+			name:         "envoy system bundle, no router",
+			dataplane:    config.RouterEnvoy,
+			noRouter:     true,
+			render:       system,
+			wantNoLookup: []string{"envoy-dataplane", "atenet"},
+		},
+		{
+			name:      "agentgateway system bundle, no router",
+			dataplane: config.RouterAgentgateway,
+			noRouter:  true,
+			render:    system,
+		},
+		{
+			name:      "agentgateway egress manifest, no router",
+			dataplane: config.RouterAgentgateway,
+			noRouter:  true,
+			render:    func(e *Env) ([]byte, error) { return e.renderAtenetEgressManifest(t.Context(), nil) },
+		},
+		{
+			name:      "agentgateway router manifest, no egress",
+			dataplane: config.RouterAgentgateway,
+			noEgress:  true,
+			render:    func(e *Env) ([]byte, error) { return e.renderAtenetRouterManifest(t.Context()) },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var looked []string
+			e := &Env{
+				Cfg: &config.Config{
+					Root: repoRoot(t), Router: tc.dataplane, Images: src,
+					NoAtenetRouter: tc.noRouter, NoAtenetEgress: tc.noEgress,
+				},
+				resolver: images.NewPrebuilt(src, func(_ context.Context, ref string) (string, error) {
+					looked = append(looked, ref)
+					return "sha256:" + strings.Repeat("2", 64), nil
+				}),
+			}
+			out, err := tc.render(e)
+			if err != nil {
+				t.Fatalf("render() error = %v", err)
+			}
+			objs, err := kube.DecodeManifestBytes(out)
+			if err != nil {
+				t.Fatalf("DecodeManifestBytes() error = %v", err)
+			}
+			for _, obj := range objs {
+				name := obj.GetName()
+				if tc.noRouter && strings.HasPrefix(name, "atenet-router") || tc.noEgress && strings.HasPrefix(name, "atenet-egress") {
+					t.Errorf("render holds %s/%s of a skipped gateway", obj.GetKind(), name)
+				}
+			}
+			for _, image := range tc.wantNoLookup {
+				if ref := src.Repo + "/" + image + ":" + src.Tag; slices.Contains(looked, ref) {
+					t.Errorf("registry lookups = %v, want none for %s", looked, image)
+				}
+			}
+		})
 	}
 }
 
@@ -1546,7 +1669,7 @@ func TestRenderAtenetEgressManifestEnvoyConcurrency(t *testing.T) {
 				return digest, nil
 			}),
 		}
-		out, err := e.renderAtenetEgressManifest(t.Context(), config.CredentialProvider{})
+		out, err := e.renderAtenetEgressManifest(t.Context(), nil)
 		if err != nil {
 			t.Fatalf("renderAtenetEgressManifest() error = %v", err)
 		}
@@ -1568,7 +1691,7 @@ func TestRenderAtenetEgressManifestEnvoyConcurrency(t *testing.T) {
 				return digest, nil
 			}),
 		}
-		out, err := e.renderAtenetEgressManifest(t.Context(), config.CredentialProvider{})
+		out, err := e.renderAtenetEgressManifest(t.Context(), nil)
 		if err != nil {
 			t.Fatalf("renderAtenetEgressManifest() error = %v", err)
 		}
@@ -1587,6 +1710,200 @@ func TestRenderAtenetEgressManifestEnvoyConcurrency(t *testing.T) {
 			t.Errorf("envoy args = %v, want %v", args, want)
 		}
 	})
+}
+
+// The forward proxy clusters read their roots through one SDS resource. The
+// bundle setting has to move that resource and mount the ConfigMap key behind
+// it as a directory: Envoy reloads on kubelet's swap of the directory, which a
+// subPath mount never sees.
+func TestRenderAtenetEgressManifestUpstreamCABundle(t *testing.T) {
+	const digest = "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+	src := images.Source{Repo: "example.com/substrate", Tag: "v1.2.3"}
+
+	type validation struct {
+		TrustedCA        struct{ Filename string } `json:"trusted_ca"`
+		WatchedDirectory struct{ Path string }     `json:"watched_directory"`
+	}
+	for _, tc := range []struct {
+		name       string
+		bundle     config.EgressUpstreamCABundle
+		wantRoots  string
+		wantWatch  string
+		wantVolume *corev1.ConfigMapVolumeSource
+	}{
+		{
+			name:      "unset trusts the image roots",
+			wantRoots: "/etc/ssl/certs/ca-certificates.crt",
+		},
+		{
+			name:      "set mounts the key as ca-bundle.pem",
+			bundle:    config.EgressUpstreamCABundle{ConfigMap: "egress-roots", Key: "roots.crt"},
+			wantRoots: "/run/egress-upstream-ca/ca-bundle.pem",
+			wantWatch: "/run/egress-upstream-ca",
+			wantVolume: &corev1.ConfigMapVolumeSource{
+				LocalObjectReference: corev1.LocalObjectReference{Name: "egress-roots"},
+				Items:                []corev1.KeyToPath{{Key: "roots.crt", Path: "ca-bundle.pem"}},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := &Env{
+				Cfg: &config.Config{Root: repoRoot(t), Router: config.RouterEnvoy, Images: src, EgressUpstreamCABundle: tc.bundle},
+				resolver: images.NewPrebuilt(src, func(context.Context, string) (string, error) {
+					return digest, nil
+				}),
+			}
+			out, err := e.renderAtenetEgressManifest(t.Context(), nil)
+			if err != nil {
+				t.Fatalf("renderAtenetEgressManifest() error = %v", err)
+			}
+
+			var sds string
+			var dep appsv1.Deployment
+			for _, doc := range strings.Split(string(out), "\n---\n") {
+				var cm corev1.ConfigMap
+				if err := yaml.Unmarshal([]byte(doc), &cm); err == nil && cm.Kind == "ConfigMap" && cm.Name == "atenet-egress" {
+					sds = cm.Data["sds-egress-upstream-validation.yaml"]
+				}
+				var d appsv1.Deployment
+				if err := yaml.Unmarshal([]byte(doc), &d); err == nil && d.Kind == "Deployment" && d.Name == "atenet-egress" {
+					dep = d
+				}
+			}
+
+			var resource struct {
+				Resources []struct {
+					Name              string     `json:"name"`
+					ValidationContext validation `json:"validation_context"`
+				} `json:"resources"`
+			}
+			if err := yaml.Unmarshal([]byte(sds), &resource); err != nil || len(resource.Resources) != 1 {
+				t.Fatalf("sds-egress-upstream-validation.yaml does not hold one resource (err %v):\n%s", err, sds)
+			}
+			got := resource.Resources[0]
+			if got.Name != "egress_upstream_validation_context" {
+				t.Errorf("SDS resource name = %q, want the one the forward proxy clusters reference", got.Name)
+			}
+			if got.ValidationContext.TrustedCA.Filename != tc.wantRoots {
+				t.Errorf("trusted_ca = %q, want %q", got.ValidationContext.TrustedCA.Filename, tc.wantRoots)
+			}
+			if got.ValidationContext.WatchedDirectory.Path != tc.wantWatch {
+				t.Errorf("watched_directory = %q, want %q", got.ValidationContext.WatchedDirectory.Path, tc.wantWatch)
+			}
+
+			var volume *corev1.ConfigMapVolumeSource
+			for _, v := range dep.Spec.Template.Spec.Volumes {
+				if v.Name == "egress-upstream-ca" {
+					volume = v.ConfigMap
+				}
+			}
+			if !reflect.DeepEqual(volume, tc.wantVolume) {
+				t.Errorf("egress-upstream-ca volume = %+v, want %+v", volume, tc.wantVolume)
+			}
+			var mounts []corev1.VolumeMount
+			for _, c := range dep.Spec.Template.Spec.Containers {
+				for _, m := range c.VolumeMounts {
+					if m.Name == "egress-upstream-ca" {
+						if c.Name != "envoy" {
+							t.Errorf("container %q mounts the bundle, want only envoy", c.Name)
+						}
+						mounts = append(mounts, m)
+					}
+				}
+			}
+			var wantMounts []corev1.VolumeMount
+			if tc.wantVolume != nil {
+				wantMounts = []corev1.VolumeMount{{Name: "egress-upstream-ca", MountPath: tc.wantWatch, ReadOnly: true}}
+			}
+			if !reflect.DeepEqual(mounts, wantMounts) {
+				t.Errorf("bundle mounts = %+v, want %+v", mounts, wantMounts)
+			}
+		})
+	}
+}
+
+func TestCheckEgressUpstreamCABundle(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), NotAfter: time.Now().Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privateKey := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}))
+	notACert := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("not DER")}))
+	withHeader := string(pem.EncodeToMemory(&pem.Block{
+		Type:    "CERTIFICATE",
+		Headers: map[string]string{"Comment": "private CA"},
+		Bytes:   der,
+	}))
+
+	setting := config.EgressUpstreamCABundle{ConfigMap: "egress-roots", Key: "ca.crt"}
+	bundle := func(data map[string]string) []runtime.Object {
+		return []runtime.Object{&corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Namespace: NamespaceAteSystem, Name: "egress-roots"},
+			Data:       data,
+		}}
+	}
+	for _, tc := range []struct {
+		name    string
+		setting config.EgressUpstreamCABundle
+		objects []runtime.Object
+		wantErr string
+	}{
+		{name: "unset checks nothing"},
+		{name: "configmap missing", setting: setting, wantErr: "configmap ate-system/egress-roots not found"},
+		{name: "key missing", setting: setting, objects: bundle(map[string]string{"other.crt": cert}), wantErr: "has no key ca.crt"},
+		{name: "empty", setting: setting, objects: bundle(map[string]string{"ca.crt": ""}), wantErr: "holds no PEM certificate"},
+		{name: "not PEM", setting: setting, objects: bundle(map[string]string{"ca.crt": "not a certificate"}), wantErr: "holds no PEM certificate"},
+		{name: "private key", setting: setting, objects: bundle(map[string]string{"ca.crt": cert + privateKey}), wantErr: "PEM block 2 is a PRIVATE KEY"},
+		{name: "not X.509", setting: setting, objects: bundle(map[string]string{"ca.crt": cert + notACert}), wantErr: "PEM block 2 is not an X.509 certificate"},
+		{name: "PEM header", setting: setting, objects: bundle(map[string]string{"ca.crt": cert + withHeader}), wantErr: "PEM block 2 has headers"},
+		{
+			// cat of two files where the first has no final newline.
+			name:    "certificates joined without a newline",
+			setting: setting,
+			objects: bundle(map[string]string{"ca.crt": strings.TrimSuffix(cert, "\n") + cert}),
+			wantErr: "of 2 PEM blocks are malformed",
+		},
+		{name: "one certificate", setting: setting, objects: bundle(map[string]string{"ca.crt": cert})},
+		{name: "two certificates", setting: setting, objects: bundle(map[string]string{"ca.crt": cert + cert})},
+		{
+			name:    "another key",
+			setting: config.EgressUpstreamCABundle{ConfigMap: "egress-roots", Key: "roots.pem"},
+			objects: bundle(map[string]string{"roots.pem": cert}),
+		},
+		{
+			// kubectl stores a file that is not valid UTF-8 under binaryData.
+			name:    "key under binaryData",
+			setting: setting,
+			objects: []runtime.Object{&corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Namespace: NamespaceAteSystem, Name: "egress-roots"},
+				BinaryData: map[string][]byte{"ca.crt": []byte("# caf\xe9\n" + cert)},
+			}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := &Env{Cfg: &config.Config{EgressUpstreamCABundle: tc.setting}, Kube: fakeKube(t, tc.objects...)}
+			err := e.checkEgressUpstreamCABundle(t.Context())
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("checkEgressUpstreamCABundle() error = %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("checkEgressUpstreamCABundle() error = %v, want it to contain %q", err, tc.wantErr)
+			}
+		})
+	}
 }
 
 // Without --fake-data-plane there is no fake-workersync rollout to wait for.
@@ -1732,8 +2049,15 @@ func fakeDeleteKube(t *testing.T, typed []runtime.Object, dyn []runtime.Object) 
 	t.Helper()
 	cs := fake.NewClientset(typed...)
 	cs.Fake.Resources = []*metav1.APIResourceList{
-		{GroupVersion: "v1", APIResources: []metav1.APIResource{{Name: "serviceaccounts", Kind: "ServiceAccount", Namespaced: true}}},
+		{GroupVersion: "v1", APIResources: []metav1.APIResource{
+			{Name: "namespaces", Kind: "Namespace"},
+			{Name: "serviceaccounts", Kind: "ServiceAccount", Namespaced: true},
+			{Name: "configmaps", Kind: "ConfigMap", Namespaced: true},
+			{Name: "services", Kind: "Service", Namespaced: true},
+			{Name: "secrets", Kind: "Secret", Namespaced: true},
+		}},
 		{GroupVersion: "apps/v1", APIResources: []metav1.APIResource{{Name: "deployments", Kind: "Deployment", Namespaced: true}}},
+		{GroupVersion: "apiextensions.k8s.io/v1", APIResources: []metav1.APIResource{{Name: "customresourcedefinitions", Kind: "CustomResourceDefinition"}}},
 		{GroupVersion: "networking.k8s.io/v1", APIResources: []metav1.APIResource{{Name: "networkpolicies", Kind: "NetworkPolicy", Namespaced: true}}},
 		{GroupVersion: "rbac.authorization.k8s.io/v1", APIResources: []metav1.APIResource{
 			{Name: "clusterroles", Kind: "ClusterRole"},

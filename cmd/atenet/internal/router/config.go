@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,11 +16,14 @@ package router
 
 import (
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 
 	"go.ate.dev/substrate/cmd/atenet/internal/router/ingress"
+	"go.ate.dev/substrate/internal/preview"
+	"go.ate.dev/substrate/internal/serverboot/pprofserver"
 )
 
 type atenetRouter string
@@ -87,27 +90,50 @@ type authConfig struct {
 	AteapiServerName     string
 }
 
-// credentialProviderConfig holds the egress gateway's connection to the
-// credential provider the MITM-leg injection resolves secrets through. A
-// non-empty Address enables injection; the rest configures the mTLS the gateway
-// dials the provider with. See cmd/atenet/internal/router/egress.
+// credentialProviderConfig holds the egress gateway's connections to the
+// credential providers the MITM-leg injection resolves secrets through. Names,
+// Addresses and ServerNames pair up by position; the rest configures the mTLS
+// the gateway dials every provider with. See cmd/atenet/internal/router/egress.
 type credentialProviderConfig struct {
-	// Name is the provider this gateway serves, as a ate-secret://
-	// prefix; a policy credential URI naming any other provider is refused.
-	// Empty disables the check (dev only).
-	Name string
-	// Address is the provider's gRPC dial target. Empty disables injection.
-	Address string
+	// Names are the providers this gateway serves, as ate-secret://
+	// prefixes; a policy credential URI naming any other provider is refused.
+	// A lone empty name disables the check (dev only).
+	Names []string
+	// Addresses are the providers' gRPC dial targets. None disables injection.
+	Addresses []string
 	// CAFile is the CA the provider's serving certificate must chain to.
 	// Required unless Insecure is set.
 	CAFile string
 	// ClientCert is the credential bundle presented to the provider as the
 	// client certificate. Required unless Insecure is set.
 	ClientCert string
-	// ServerName is the SAN/SNI expected on the provider's serving certificate.
-	ServerName string
+	// ServerNames are the SAN/SNI expected on each provider's serving
+	// certificate. Empty leaves them all unset.
+	ServerNames []string
 	// Insecure dials the provider without TLS; explicit development-only opt-in.
 	Insecure bool
+}
+
+// validate checks that the repeated provider flags pair up.
+func (p credentialProviderConfig) validate() error {
+	if len(p.Names) != len(p.Addresses) {
+		return fmt.Errorf("got %d --credential-provider-name for %d --credential-provider-address, want one per address", len(p.Names), len(p.Addresses))
+	}
+	if len(p.ServerNames) != 0 && len(p.ServerNames) != len(p.Addresses) {
+		return fmt.Errorf("got %d --credential-provider-server-name for %d --credential-provider-address, want one per address or none", len(p.ServerNames), len(p.Addresses))
+	}
+	for i, name := range p.Names {
+		if p.Addresses[i] == "" {
+			return fmt.Errorf("--credential-provider-address must not be empty")
+		}
+		if name == "" && len(p.Names) > 1 {
+			return fmt.Errorf("an empty --credential-provider-name serves every credential URI, so it must be the only provider")
+		}
+		if slices.Contains(p.Names[:i], name) {
+			return fmt.Errorf("--credential-provider-name %q repeats", name)
+		}
+	}
+	return nil
 }
 
 // routerConfig holds deployment setup and endpoint options for the router node instance.
@@ -154,17 +180,31 @@ type routerConfig struct {
 	// EgressPolicy, and so how long a policy change takes to bite. 0 disables
 	// the cache.
 	EgressPolicyCacheTTL time.Duration
+	// ClientCertSDSPath is the unix socket the egress gateway serves upstream
+	// client certificates on, for its Envoy's on-demand SDS. Empty turns
+	// client certificates off: every request whose rule selects one is denied.
+	ClientCertSDSPath string
+
+	// Gates are the router's preview gates.
+	Gates *preview.Gates
+
+	// IngressCache configures the ingress-cache filter. It only applies with
+	// the IngressCache preview gate.
+	IngressCache IngressCacheConfig
 
 	// CredentialProvider configures egress credential injection on the MITM leg.
-	// Only the egress gateway sets it, and only when injection is enabled: an
-	// empty CredentialProvider.Address leaves the injector disabled, so a rule
-	// that requires an injection is skipped and the request passes through
-	// without the credential. See egress.Handler.
+	// Only the egress gateway sets it, and only when injection is enabled: a
+	// CredentialProvider with no Addresses leaves the injector disabled, so a
+	// request that needs an injection is denied. See egress.Handler.
 	CredentialProvider credentialProviderConfig
+	// TokenExchangeCAFile holds PEM certificates the egress gateway trusts for
+	// token exchange endpoints, in addition to the system roots.
+	TokenExchangeCAFile string
 
 	LogLevel    string
 	MetricsAddr string
 	HealthAddr  string
+	Pprof       *pprofserver.Config
 	// OtlpCollectorAddress is the OTLP gRPC collector that Envoy reports
 	// tracing spans to, as host:port or an http:// URL. It defaults to
 	// OTEL_EXPORTER_OTLP_ENDPOINT — Envoy gets its whole configuration over
@@ -281,6 +321,12 @@ func (c routerConfig) validate() error {
 	if err := c.validateIngressAuth(); err != nil {
 		return err
 	}
+	if err := c.CredentialProvider.validate(); err != nil {
+		return err
+	}
+	if err := c.Pprof.Validate(); err != nil {
+		return err
+	}
 
 	if c.ExtProcMaxRequests < 0 {
 		return fmt.Errorf("--extproc-max-requests must not be negative, got %d (0 derives it from --parked-request-max)", c.ExtProcMaxRequests)
@@ -295,6 +341,9 @@ func (c routerConfig) validate() error {
 	}
 	if c.EgressPolicyCacheTTL < 0 {
 		return fmt.Errorf("--egress-policy-cache-ttl must not be negative, got %s (0 disables the cache)", c.EgressPolicyCacheTTL)
+	}
+	if c.ClientCertSDSPath != "" && (!c.Mode.ServesEgress() || c.atenetRouter() != atenetRouterEnvoy) {
+		return fmt.Errorf("--client-cert-sds-uds-path only applies to the egress gateway with the Envoy dataplane")
 	}
 	if c.DrainDelay < 0 {
 		return fmt.Errorf("--drain-delay must not be negative, got %s", c.DrainDelay)

@@ -1,6 +1,6 @@
 //go:build linux
 
-// Copyright 2026 Google LLC
+// Copyright 2026 The Agent Substrate Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,11 +17,13 @@
 package imagecache
 
 import (
+	"archive/tar"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -30,40 +32,11 @@ import (
 	"go.ate.dev/substrate/internal/roottest"
 )
 
-// writeLayer builds a layer dir (fs/ tree + whiteouts.json) as the store's
-// unpack would.
-func writeLayer(t *testing.T, dir string, files map[string]string, wh *whiteoutSet) {
-	t.Helper()
-	fs := filepath.Join(dir, layerFSDirName)
-	if err := os.MkdirAll(fs, 0o755); err != nil {
-		t.Fatalf("mkdir fs: %v", err)
-	}
-	for name, body := range files {
-		p := filepath.Join(fs, name)
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			t.Fatalf("mkdir %s: %v", name, err)
-		}
-		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
-			t.Fatalf("write %s: %v", name, err)
-		}
-	}
-	if wh != nil {
-		wh.Version = 1
-		b, err := json.Marshal(wh)
-		if err != nil {
-			t.Fatalf("marshal whiteouts: %v", err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, layerWhiteoutsFileName), b, 0o600); err != nil {
-			t.Fatalf("write whiteouts.json: %v", err)
-		}
-	}
-}
-
-// FinalizeLayer materializes whiteout devices (mknod, CAP_MKNOD) and opaque
+// FinalizeLayer materializes 0:0 whiteout devices and opaque
 // xattrs (trusted.*, CAP_SYS_ADMIN); only root has those in a plain test
 // environment. Runs in privileged CI / root shells, skips elsewhere.
 func TestFinalizeLayer_MaterializesWhiteouts(t *testing.T) {
-	roottest.Require(t, "CAP_MKNOD + CAP_SYS_ADMIN for trusted.* xattrs")
+	roottest.Require(t, "CAP_SYS_ADMIN for trusted.* xattrs")
 	dir := t.TempDir()
 	writeLayer(t, dir,
 		map[string]string{"kept.txt": "kept"},
@@ -207,6 +180,48 @@ func TestSetupBundleRootfs_ImplicitDirMetadataRepair(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(bundle, "upper", "secret")); err != nil {
 		t.Errorf("repair did not copy up into the bundle upper: %v", err)
 	}
+}
+
+// The merged rootfs root is the container's "/"; at 0700 a non-root container
+// cannot search it and can exec nothing.
+func TestSetupBundleRootfs_RootIsSearchableByNonRoot(t *testing.T) {
+	assertSearchable := func(t *testing.T, rootfs string) {
+		t.Helper()
+		fi, err := os.Stat(rootfs)
+		if err != nil {
+			t.Fatalf("stat merged rootfs root: %v", err)
+		}
+		if perm := fi.Mode().Perm(); perm&0o005 != 0o005 {
+			t.Errorf("merged rootfs root mode = %04o, want world read+search", perm)
+		}
+	}
+
+	t.Run("zero layers", func(t *testing.T) {
+		bundle := t.TempDir()
+		if err := WriteSpec(bundle, &OverlaySpec{Layers: nil}); err != nil {
+			t.Fatalf("WriteSpec: %v", err)
+		}
+		if err := SetupBundleRootfs(bundle); err != nil {
+			t.Fatalf("SetupBundleRootfs: %v", err)
+		}
+		assertSearchable(t, filepath.Join(bundle, "rootfs"))
+	})
+
+	t.Run("overlay", func(t *testing.T) {
+		roottest.Require(t, "mount/unmount")
+		layer := t.TempDir()
+		writeLayer(t, layer, map[string]string{"bin/app": "x"}, nil)
+
+		bundle := t.TempDir()
+		if err := WriteSpec(bundle, &OverlaySpec{Layers: []string{layer}}); err != nil {
+			t.Fatalf("WriteSpec: %v", err)
+		}
+		if err := SetupBundleRootfs(bundle); err != nil {
+			t.Fatalf("SetupBundleRootfs: %v", err)
+		}
+		t.Cleanup(func() { _ = UnmountAllUnder(bundle) })
+		assertSearchable(t, filepath.Join(bundle, "rootfs"))
+	})
 }
 
 // Full overlay mount + UnmountAllUnder round trip; needs CAP_SYS_ADMIN.
@@ -386,6 +401,409 @@ func TestSetupBundleRootfs_ImageVolumes(t *testing.T) {
 			}
 			if _, err := os.Stat(filepath.Join(mnt, "layer0.txt")); err == nil {
 				t.Error("volume still shows content after unmount")
+			}
+		})
+	}
+}
+
+// unpackTestLayer unpacks entries into a layer dir under dir the way the
+// store's unpack does: the tree under fs/ plus its whiteouts.json.
+func unpackTestLayer(t *testing.T, dir string, entries []tarEntry) {
+	t.Helper()
+	fsDir := filepath.Join(dir, layerFSDirName)
+	if err := os.Mkdir(fsDir, 0o755); err != nil {
+		t.Fatalf("mkdir fs: %v", err)
+	}
+	wh, err := unpackInto(t, fsDir, buildTar(t, entries))
+	if err != nil {
+		t.Fatalf("unpackLayer: %v", err)
+	}
+	b, err := json.Marshal(wh)
+	if err != nil {
+		t.Fatalf("marshal whiteouts: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, layerWhiteoutsFileName), b, 0o600); err != nil {
+		t.Fatalf("write whiteouts.json: %v", err)
+	}
+}
+
+// TestSetupBundleRootfs_PresentsLayerOwnership composes a rootfs from layers
+// unpacked from tars and checks the merged view shows the owners the tars
+// record: the view runsc's gofer and virtiofsd serve to the actor. The top
+// layer adds files under the private home directory and the setgid team
+// directory without declaring them, so the merged directories' owners and
+// modes also have to survive the implicit-dir repair, which copies them from
+// the base layer's unpacked tree. It runs as root and under the gVisor
+// worker's capabilities, which have no CAP_FSETID.
+func TestSetupBundleRootfs_PresentsLayerOwnership(t *testing.T) {
+	roottest.Require(t, "chown and mount")
+	t.Run("root", testSetupBundleRootfsPresentsLayerOwnership)
+	runUnderCaps(t, "gvisor-worker-caps", gvisorWorkerCaps, testSetupBundleRootfsPresentsLayerOwnership)
+}
+
+func testSetupBundleRootfsPresentsLayerOwnership(t *testing.T) {
+	base := t.TempDir()
+	unpackTestLayer(t, base, ownershipEntries)
+	top := t.TempDir()
+	unpackTestLayer(t, top, []tarEntry{
+		{name: "home/agent/.profile", typeflag: tar.TypeReg, mode: 0o600, body: "p", uid: 1000, gid: 1000},
+		{name: "srv/team/notes", typeflag: tar.TypeReg, mode: 0o664, body: "n", uid: 1000, gid: 100},
+	})
+
+	bundle := t.TempDir()
+	if err := WriteSpec(bundle, &OverlaySpec{Layers: []string{base, top}}); err != nil {
+		t.Fatalf("WriteSpec: %v", err)
+	}
+	if err := SetupBundleRootfs(bundle); err != nil {
+		t.Fatalf("SetupBundleRootfs: %v", err)
+	}
+	t.Cleanup(func() { _ = UnmountAllUnder(bundle) })
+
+	rootfs := filepath.Join(bundle, "rootfs")
+	assertOwner(t, filepath.Join(rootfs, "home/agent"), 1000, 1000, os.ModeDir|0o700)
+	assertOwner(t, filepath.Join(rootfs, "home/agent/.bashrc"), 1000, 1000, 0o644)
+	assertOwner(t, filepath.Join(rootfs, "home/agent/.profile"), 1000, 1000, 0o600)
+	assertOwner(t, filepath.Join(rootfs, "home/agent/rc"), 1002, 1002, os.ModeSymlink|0o777)
+	assertOwner(t, filepath.Join(rootfs, "srv/app.conf"), 1000, 2000, 0o640)
+	assertOwner(t, filepath.Join(rootfs, "srv/team"), 1000, 100, os.ModeDir|os.ModeSetgid|0o775)
+	assertOwner(t, filepath.Join(rootfs, "opt/app"), 1001, 1001, os.ModeDir|0o555)
+	assertOwner(t, filepath.Join(rootfs, "home"), 0, 0, os.ModeDir|0o755)
+}
+
+// TestSetupBundleRootfs_RepairsWhiteoutParentUnderSetgidDir checks the repair
+// of an implicit directory that FinalizeLayer creates for a whiteout. The top
+// layer declares srv/shared setgid with group 1000 and whites out a file in
+// srv/shared/docs without declaring docs, so docs starts as 0:1000 with
+// setgid inherited. The repair must still give it the base layer's 02770, and
+// in the gVisor worker root is not in group 1000 and has no CAP_FSETID.
+func TestSetupBundleRootfs_RepairsWhiteoutParentUnderSetgidDir(t *testing.T) {
+	roottest.Require(t, "chown, mknod and mount")
+	t.Run("root", testSetupBundleRootfsRepairsWhiteoutParentUnderSetgidDir)
+	runUnderCaps(t, "gvisor-worker-caps", gvisorWorkerCaps, testSetupBundleRootfsRepairsWhiteoutParentUnderSetgidDir)
+}
+
+func testSetupBundleRootfsRepairsWhiteoutParentUnderSetgidDir(t *testing.T) {
+	base := t.TempDir()
+	unpackTestLayer(t, base, []tarEntry{
+		{name: "srv/shared/docs/", typeflag: tar.TypeDir, mode: 0o2770, uid: 1000, gid: 1000},
+		{name: "srv/shared/docs/old", typeflag: tar.TypeReg, mode: 0o660, body: "o", uid: 1000, gid: 1000},
+	})
+	top := t.TempDir()
+	unpackTestLayer(t, top, []tarEntry{
+		{name: "srv/shared/", typeflag: tar.TypeDir, mode: 0o2775, gid: 1000},
+		{name: "srv/shared/docs/.wh.old", typeflag: tar.TypeReg},
+	})
+
+	bundle := t.TempDir()
+	if err := WriteSpec(bundle, &OverlaySpec{Layers: []string{base, top}}); err != nil {
+		t.Fatalf("WriteSpec: %v", err)
+	}
+	if err := SetupBundleRootfs(bundle); err != nil {
+		t.Fatalf("SetupBundleRootfs: %v", err)
+	}
+	t.Cleanup(func() { _ = UnmountAllUnder(bundle) })
+
+	// FinalizeLayer created docs in the top layer under the setgid parent.
+	assertOwner(t, filepath.Join(top, layerFSDirName, "srv/shared/docs"), 0, 1000, 0)
+	rootfs := filepath.Join(bundle, "rootfs")
+	assertOwner(t, filepath.Join(rootfs, "srv/shared/docs"), 1000, 1000, os.ModeDir|os.ModeSetgid|0o770)
+	if _, err := os.Lstat(filepath.Join(rootfs, "srv/shared/docs/old")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("whited-out srv/shared/docs/old: Lstat error %v, want ErrNotExist", err)
+	}
+}
+
+// fakeMounts fakes mounts on a real directory tree, keyed by absolute path.
+type fakeMounts struct {
+	// mounted counts the mounts stacked at each path.
+	mounted map[string]int
+	// statErr is returned by statx for each path until its last mount is
+	// detached.
+	statErr map[string]error
+}
+
+// sys returns a mountSys that runs the real statx and then applies f.
+func (f *fakeMounts) sys(t *testing.T) mountSys {
+	return mountSys{
+		statx: func(dirfd int, path string) (unix.Statx_t, error) {
+			if dirfd != unix.AT_FDCWD {
+				dir, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", dirfd))
+				if err != nil {
+					t.Fatal(err)
+				}
+				path = filepath.Join(dir, path)
+			}
+			if err := f.statErr[path]; err != nil {
+				return unix.Statx_t{}, err
+			}
+			sx, err := statxAt(unix.AT_FDCWD, path)
+			if f.mounted[path] > 0 {
+				sx.Attributes |= unix.STATX_ATTR_MOUNT_ROOT
+			}
+			return sx, err
+		},
+		unmount: func(target string, flags int) error {
+			if flags != unix.MNT_DETACH|unix.UMOUNT_NOFOLLOW {
+				t.Errorf("unmount(%q) flags = %#x, want MNT_DETACH|UMOUNT_NOFOLLOW", target, flags)
+			}
+			if f.mounted[target] == 0 {
+				return unix.EINVAL
+			}
+			if f.mounted[target]--; f.mounted[target] == 0 {
+				delete(f.statErr, target)
+			}
+			return nil
+		},
+	}
+}
+
+func TestUnmount_DirArgument(t *testing.T) {
+	for _, unmount := range []func(string) error{UnmountAllUnder, UnmountBundlesUnder} {
+		for _, dir := range []string{"", ".", "bundles"} {
+			if err := unmount(dir); err == nil {
+				t.Errorf("unmount(%q) = nil, want error for a relative dir", dir)
+			}
+		}
+		if err := unmount(filepath.Join(t.TempDir(), "missing")); err != nil {
+			t.Errorf("unmount(missing dir) = %v, want nil", err)
+		}
+	}
+}
+
+func TestUnmount_FakeMounts(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		find    func(string, mountSys) ([]mountPoint, error)
+		mounted map[string]int   // relative path -> stacked mounts
+		statErr map[string]error // relative path -> statx error
+		// left are the mounts that must remain; all others must be detached.
+		left    map[string]int
+		wantErr []error
+		wantMsg string
+	}{{
+		name:    "bad entry, walk",
+		find:    mountPointsUnder,
+		mounted: map[string]int{"a/rootfs": 1, "b/rootfs": 1},
+		statErr: map[string]error{"a/volumes/bad": unix.EACCES},
+		wantErr: []error{unix.EACCES},
+	}, {
+		name:    "bad entry, bundles",
+		find:    bundleMountPoints,
+		mounted: map[string]int{"a/rootfs": 1, "b/rootfs": 1},
+		statErr: map[string]error{"a/volumes/bad": unix.EACCES},
+		wantErr: []error{unix.EACCES},
+	}, {
+		// The dead mount is detached. other/rootfs is not a mount, so its
+		// statx error is returned.
+		name:    "dead mount, walk",
+		find:    mountPointsUnder,
+		mounted: map[string]int{"main/volumes/fuse": 1},
+		statErr: map[string]error{"main/volumes/fuse": unix.ENOTCONN, "other/rootfs": unix.EIO},
+		wantErr: []error{unix.EIO},
+	}, {
+		name:    "dead mount, bundles",
+		find:    bundleMountPoints,
+		mounted: map[string]int{"main/volumes/fuse": 1},
+		statErr: map[string]error{"main/volumes/fuse": unix.ENOTCONN, "other/rootfs": unix.EIO},
+		wantErr: []error{unix.EIO},
+	}, {
+		name:    "gives up after max passes",
+		find:    bundleMountPoints,
+		mounted: map[string]int{"main/rootfs": maxUnmountPasses + 1},
+		left:    map[string]int{"main/rootfs": 1},
+		wantMsg: "mounts remain",
+	}, {
+		// Only rootfs and volumes/* of each container are checked, also for
+		// containers named like bundle subdirs. link is a symlink to main.
+		name: "bundles checks only bundle mounts",
+		find: bundleMountPoints,
+		mounted: map[string]int{
+			"main/rootfs": 1, "main/volumes/agent": 1, "upper/rootfs": 1, "volumes/volumes/data": 1,
+			"main/upper": 1, "main/other": 1, "plain/rootfs/inner": 1, "link/rootfs": 1,
+		},
+		left: map[string]int{"main/upper": 1, "main/other": 1, "plain/rootfs/inner": 1, "link/rootfs": 1},
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(filepath.Join(root, "main"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("main", filepath.Join(root, "link")); err != nil {
+				t.Fatal(err)
+			}
+			f := &fakeMounts{mounted: map[string]int{}, statErr: map[string]error{}}
+			for rel, n := range tc.mounted {
+				f.mounted[filepath.Join(root, rel)] = n
+			}
+			for rel, e := range tc.statErr {
+				f.statErr[filepath.Join(root, rel)] = e
+			}
+			for _, m := range []map[string]int{tc.mounted, tc.left} {
+				for rel := range m {
+					if err := os.MkdirAll(filepath.Join(root, rel), 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			for rel := range tc.statErr {
+				if err := os.MkdirAll(filepath.Join(root, rel), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			err = unmountAllUnder(root, f.sys(t), tc.find)
+			for _, want := range tc.wantErr {
+				if !errors.Is(err, want) {
+					t.Errorf("unmountAllUnder = %v, want %v", err, want)
+				}
+			}
+			if tc.wantMsg != "" && (err == nil || !strings.Contains(err.Error(), tc.wantMsg)) {
+				t.Errorf("unmountAllUnder = %v, want %q", err, tc.wantMsg)
+			}
+			if tc.wantErr == nil && tc.wantMsg == "" && err != nil {
+				t.Errorf("unmountAllUnder = %v, want nil", err)
+			}
+			for rel, e := range tc.statErr {
+				if tc.mounted[rel] > 0 && tc.left[rel] == 0 && errors.Is(err, e) {
+					t.Errorf("unmountAllUnder = %v, want no error for detached %s", err, rel)
+				}
+			}
+			for rel := range tc.mounted {
+				if got := f.mounted[filepath.Join(root, rel)]; got != tc.left[rel] {
+					t.Errorf("%s: %d mounts left, want %d", rel, got, tc.left[rel])
+				}
+			}
+		})
+	}
+}
+
+func TestSetupBundleRootfs_MultiBundleUnmount(t *testing.T) {
+	roottest.Require(t, "mount/unmount")
+
+	rootLayer := t.TempDir()
+	writeLayer(t, rootLayer, map[string]string{"root.txt": "root"}, nil)
+	volLayer1 := t.TempDir()
+	writeLayer(t, volLayer1, map[string]string{"vol1.txt": "vol1"}, nil)
+	volLayer2 := t.TempDir()
+	writeLayer(t, volLayer2, map[string]string{"vol.txt": "vol"}, nil)
+
+	// Containers and volumes named after bundle subdirs must still be found.
+	bundlesDir := filepath.Join(t.TempDir(), "bundles")
+	t.Cleanup(func() { _ = UnmountBundlesUnder(bundlesDir) })
+	var want []string
+	for _, c := range []string{"main", "upper", "rootfs", "volumes"} {
+		b := filepath.Join(bundlesDir, c)
+		if err := os.MkdirAll(b, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		spec := &OverlaySpec{Layers: []string{rootLayer}}
+		want = append(want, filepath.Join(b, "rootfs"))
+		if c == "main" {
+			for _, v := range []string{"agent", "upper"} {
+				spec.ImageVolumes = append(spec.ImageVolumes, ImageVolumeOverlay{Name: v, Layers: []string{volLayer1, volLayer2}})
+				want = append(want, ImageVolumeMountPath(b, v))
+			}
+		}
+		if err := WriteSpec(b, spec); err != nil {
+			t.Fatalf("WriteSpec(%q): %v", b, err)
+		}
+		if err := SetupBundleRootfs(b); err != nil {
+			t.Fatalf("SetupBundleRootfs(%q): %v", b, err)
+		}
+	}
+	slices.Sort(want)
+
+	points, err := bundleMountPoints(bundlesDir, hostMountSys())
+	if err != nil {
+		t.Fatalf("bundleMountPoints(bundlesDir): %v", err)
+	}
+	if got := mountPaths(points); !slices.Equal(got, want) {
+		t.Fatalf("bundleMountPoints(bundlesDir) = %q, want %q", got, want)
+	}
+	if err := UnmountBundlesUnder(bundlesDir); err != nil {
+		t.Fatalf("UnmountBundlesUnder(bundlesDir): %v", err)
+	}
+	if points, err := mountPointsUnder(bundlesDir, hostMountSys()); err != nil || len(points) != 0 {
+		t.Errorf("after UnmountBundlesUnder: mounts %q, err %v; want none", mountPaths(points), err)
+	}
+}
+
+func TestUnmount_RealMounts(t *testing.T) {
+	roottest.Require(t, "mount/unmount")
+	// mount attaches a tmpfs at dir/rel, or binds dir/src there if src is set.
+	mount := func(t *testing.T, dir, rel, src string) {
+		target := filepath.Join(dir, rel)
+		var err error
+		if src == "" {
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			err = unix.Mount("tmpfs", target, "tmpfs", 0, "")
+		} else {
+			for _, f := range []string{filepath.Join(dir, src), target} {
+				if err := os.WriteFile(f, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err = unix.Mount(filepath.Join(dir, src), target, "", unix.MS_BIND, "")
+		}
+		if err != nil {
+			t.Fatalf("mount at %q: %v", target, err)
+		}
+		t.Cleanup(func() { _ = unix.Unmount(target, unix.MNT_DETACH) })
+	}
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, dir string)
+		// found are the mounts the first walk lists, relative to dir.
+		found []string
+		// unmount runs after the walk, if set. No mount may remain after it.
+		unmount func(string) error
+	}{{
+		name: "stacked",
+		setup: func(t *testing.T, dir string) {
+			for range 3 {
+				mount(t, dir, "main/rootfs", "")
+			}
+		},
+		found:   []string{"main/rootfs"},
+		unmount: UnmountBundlesUnder,
+	}, {
+		// The mount over a hides the mount at a/b from the first walk.
+		name: "shadowed",
+		setup: func(t *testing.T, dir string) {
+			mount(t, dir, "a/b", "")
+			mount(t, dir, "a", "")
+		},
+		found:   []string{"a"},
+		unmount: UnmountAllUnder,
+	}, {
+		// runsc leaves a bind-mounted file in its state dir.
+		name:  "file bind mount",
+		setup: func(t *testing.T, dir string) { mount(t, dir, "null-netns", "netns") },
+		found: []string{"null-netns"},
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			tc.setup(t, dir)
+			points, err := mountPointsUnder(dir, hostMountSys())
+			var want []string
+			for _, rel := range tc.found {
+				want = append(want, filepath.Join(dir, rel))
+			}
+			if got := mountPaths(points); err != nil || !slices.Equal(got, want) {
+				t.Fatalf("mountPointsUnder = %q, %v; want %q", got, err, want)
+			}
+			if tc.unmount == nil {
+				return
+			}
+			if err := tc.unmount(dir); err != nil {
+				t.Fatalf("unmount: %v", err)
+			}
+			if points, err := mountPointsUnder(dir, hostMountSys()); err != nil || len(points) != 0 {
+				t.Errorf("after unmount: mounts %q, err %v; want none", mountPaths(points), err)
 			}
 		})
 	}
