@@ -22,15 +22,15 @@ import (
 
 type hostedActor struct {
 	// Immutable after admission.
-	attribution resources.ActorAttribution
+	attribution resources.ActorAttribution //nolint:unused // not read yet; set once actor admission is implemented
 	// Mutable fields are guarded by actorsMu.
-	network *actornet.SandboxSession
+	network *actornet.SandboxSession //nolint:unused // not read yet; set once actor networking is implemented
 	// Nil until boot publishes the VM.
-	vm *runningActor
+	vm *runningActor //nolint:unused // not read yet; set once VM boot is implemented
 	// usage is this activation's epoch, CPU baseline, and latest sample.
 	// Immutable after admission.
-	usage *workerstats.Activation
+	usage *workerstats.Activation //nolint:unused // not read yet; set once usage sampling is implemented
 	// memoryBytes is the actor's memory limit, what it books on the worker.
 	// Immutable after admission.
-	memoryBytes int64
+	memoryBytes int64 //nolint:unused // not read yet; set once actor admission is implemented
 }

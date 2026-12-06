@@ -161,14 +161,33 @@ spec:
 // config, PrepareFirecrackerVMDeps fails clearly for an architecture other
 // than the host's rather than attempting to verify a binary this checkout
 // does not have, since only one arch's binary is ever checked in.
+//
+// firecrackerArches walks firecrackerSupportedArches in its fixed
+// (amd64, arm64) order and verifies the real checked-in binary as soon as it
+// reaches whichever entry equals runtime.GOARCH, before ever getting to the
+// other, unstaged arch. So the host arch's binary must actually exist here
+// with a matching digest, or the test only passes by accident of which arch
+// happens to run first on a given machine (it did, locally, on arm64, since
+// amd64 is checked first and mismatches immediately there — but on an amd64
+// runner the host arch is checked first instead, and failed for the wrong
+// reason: a missing file, not the intended "other arch unstaged" error).
 func TestPrepareFirecrackerVMDepsOnNonHostArch(t *testing.T) {
 	silenceStepLog(t)
 
 	root := t.TempDir()
-	firecrackerTestTemplate(t, root, map[string]string{
-		"amd64": sha256HexString("amd64-bytes"),
-		"arm64": sha256HexString("arm64-bytes"),
-	})
+	const hostBytes = "pretend-firecracker-elf-bytes-for-the-host-arch"
+	hostSHA := sha256HexString(hostBytes)
+	digestByArch := map[string]string{"amd64": sha256HexString("amd64-placeholder"), "arm64": sha256HexString("arm64-placeholder")}
+	digestByArch[runtime.GOARCH] = hostSHA
+	firecrackerTestTemplate(t, root, digestByArch)
+	binDir := filepath.Join(root, "manifests", "ate-install", "firecracker")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "firecracker"), []byte(hostBytes), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
 	env := &Env{Cfg: &config.Config{Root: root, Kind: false, BucketName: "test-bucket"}}
 	_, err := env.PrepareFirecrackerVMDeps(t.Context())
 	if err == nil {
