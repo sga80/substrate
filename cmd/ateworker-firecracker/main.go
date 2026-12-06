@@ -143,7 +143,7 @@ type AteWorkerService struct {
 var _ ateworkerpb.WorkerServer = (*AteWorkerService)(nil)
 
 func main() {
-	pid1.RunIfPID1()
+	pid1.RunIfPID1(pid1.Options{})
 	pflag.Parse()
 	if *showVersion {
 		fmt.Println(version.String())
@@ -168,7 +168,8 @@ func do(ctx context.Context) error {
 	if err := serverboot.SetLogLevel(*logLevelFlag); err != nil {
 		return err
 	}
-	if err := preview.Init(*previewFlags...); err != nil {
+	_, err := preview.New(*previewFlags...)
+	if err != nil {
 		return fmt.Errorf("invalid --preview: %w", err)
 	}
 	slog.InfoContext(ctx, "ateworker-firecracker booting", slog.String("version", version.Version))
