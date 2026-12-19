@@ -23,6 +23,7 @@ package all
 import (
 	_ "go.ate.dev/substrate/cmd/ate-setup/internal/demos/claudemultiplex"
 	_ "go.ate.dev/substrate/cmd/ate-setup/internal/demos/counter"
+	_ "go.ate.dev/substrate/cmd/ate-setup/internal/demos/counterfirecracker"
 	_ "go.ate.dev/substrate/cmd/ate-setup/internal/demos/countermicrovm"
 	_ "go.ate.dev/substrate/cmd/ate-setup/internal/demos/egress"
 	_ "go.ate.dev/substrate/cmd/ate-setup/internal/demos/egressmicrovm"

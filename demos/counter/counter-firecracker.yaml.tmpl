@@ -1,0 +1,63 @@
+# Copyright 2026 The Agent Substrate Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Worker pool for the Firecracker variant of the counter demo. Mirrors
+# demos/counter/counter-microvm.yaml.tmpl. ateworker-firecracker's
+# RunWorkload is still under active development (M2) and does not boot a
+# real guest yet, so this pool exists to give the worker image and the
+# firecracker SandboxConfig a real place to build, schedule and reach
+# Ready while that work lands - not a working end-to-end demo yet. The
+# ActorTemplate is not a CRD; it lives in
+# counter-firecracker-template.yaml.tmpl and is created through the ate
+# API with `kubectl ate create actor-template`. The cluster-wide
+# `firecracker` SandboxConfig referenced by the pool is installed by
+# `deploy ate-system --sandbox-classes=gvisor,firecracker`.
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ate-demo-counter-firecracker
+
+---
+
+apiVersion: ate.dev/v1
+kind: WorkerPool
+metadata:
+  name: counter-firecracker
+  namespace: ate-demo-counter-firecracker
+  labels:
+    workload: counter-firecracker
+spec:
+  # Two workers: one for the demo actor, one spare for the golden actor the
+  # template reconciler runs while building the golden snapshot. See
+  # counter-microvm.yaml.tmpl's own comment for why this isn't 1.
+  replicas: 2
+  sandboxClasses:
+  - name: firecracker
+    configRef:
+      name: firecracker
+  workerImage: ko://go.ate.dev/substrate/cmd/ateworker-firecracker
+  template:
+    # Per-worker resources: these size the worker POD and advertise its
+    # scheduling capacity (the per-actor ceiling). Matches
+    # counter-microvm.yaml.tmpl's values; revisit once ateworker-firecracker's
+    # own per-actor overhead (actorOverhead in cmd/ateworker-firecracker/run.go)
+    # is actually computed instead of a TODO placeholder.
+    resources:
+      limits:
+        cpu: "1"
+        memory: 1Gi
+      requests:
+        cpu: 250m
+        memory: 1Gi
