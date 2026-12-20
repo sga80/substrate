@@ -228,14 +228,13 @@ func (s *AteWorkerService) coldBootActorRetrying(ctx context.Context, p actorBoo
 // the actor's lifecycle lock and owns the lifecycle logging.
 func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams) (retErr error) {
 	//this is where the actual work happens , we create the jailer, setup the root fs etc
-	actorUID := p.actorUID
+	//actorUID := p.actorUID
 
 	// All of the actor's containers share the one micro-VM (which is the pod
 	// sandbox): each gets its own overlay rootfs and its own kata-agent
 	// CreateContainer/StartContainer, driven below after the shared boot +
 	// CreateSandbox + guest networking.
-	containers := p.containers
-
+	//containers := p.containers
 
 	return nil
 }
