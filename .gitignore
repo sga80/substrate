@@ -69,6 +69,13 @@ Thumbs.db
 
 # Substrate agent workspace scratchpads
 .agents/scratch/
+
+# Local-only manual-test manifests, not part of the repo's own demos/
+/k8s-manifests/
+
+# Local-only firecracker binary assets (kernel, firecracker, rootfs ext4),
+# not checked in — PrepareFirecrackerVMDeps hashes/stages these from here.
+/manifests/ate-install/firecracker/
 /cmd/benchmarking/isolate/fake-atelet/fake-atelet
 /cmd/benchmarking/isolate/fake-workersync/fake-workersync
 /demos/claude-code-multiplex/ui/ui-server

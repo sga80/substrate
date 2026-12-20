@@ -34,6 +34,7 @@ import (
 	atev1 "go.ate.dev/substrate/api/infra/k8s/ate/v1"
 	"go.ate.dev/substrate/internal/actorlock"
 	"go.ate.dev/substrate/internal/actorlog"
+	"go.ate.dev/substrate/internal/apierror"
 	"go.ate.dev/substrate/internal/ateinterceptors"
 	"go.ate.dev/substrate/internal/ateworker/actornet"
 	"go.ate.dev/substrate/internal/ateworker/cgroup"
@@ -75,6 +76,10 @@ var (
 // atelet's poll interval floor. It keeps statsSweepBudget inside one interval.
 const minUsageSampleInterval = 50 * time.Second
 const serviceName = "ateworker-firecracker"
+
+const (
+	rpcRunWorkload = "RunWorkload"
+)
 
 // crashReporter is the slice of register.CrashReporter the service uses.
 type crashReporter interface {
@@ -389,4 +394,13 @@ func NewService(podUID, fcBinary string, guestDebug bool, maxActors int, tunnel 
 	}
 	s.borrow = &memborrow.Ledger{Unbooked: s.unbookedMemory}
 	return s
+}
+
+// rejectIfDraining returns a codes.Unavailable error if ateworker has begun graceful
+// shutdown.
+func (s *AteWorkerService) rejectIfDraining() error {
+	if s.shuttingDown.Load() {
+		return apierror.Unavailable("worker draining: not accepting new workloads")
+	}
+	return nil
 }

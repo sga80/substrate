@@ -12,7 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Add more details as we implement them
+# cmd/ate-setup/internal/steps/firecracker.go fetches both assets live - the
+# firecracker binary from its GitHub release, the guest kernel from
+# Firecracker's own firecracker-ci bucket (not a checked-in file) - verifies
+# them against the digests pinned below, and stages them into this cluster's
+# own asset bucket under firecracker-assets/<arch>/<sha256>.
 
 apiVersion: ate.dev/v1
 kind: SandboxConfig
@@ -29,9 +33,15 @@ spec:
     assets:
       arm64:
         firecracker:
-          url: "${BUCKET_SCHEME}://${ASSET_BUCKET_NAME}/firecracker-assets/arm64/6f9e08df0a0072e3e7086c51ff434c034d705845e349175a01beb3f9cc025ce3"
-          sha256: "6f9e08df0a0072e3e7086c51ff434c034d705845e349175a01beb3f9cc025ce3"
+          url: "${BUCKET_SCHEME}://${ASSET_BUCKET_NAME}/firecracker-assets/arm64/ee26e30435be822ec9de225d1255110bf3f5aa296e748d9416df53afa392b665"
+          sha256: "ee26e30435be822ec9de225d1255110bf3f5aa296e748d9416df53afa392b665"
+        kernel:
+          url: "${BUCKET_SCHEME}://${ASSET_BUCKET_NAME}/firecracker-assets/arm64/32355c100a68c0dd448d7ed4afb3e4fc44c0df674dd60d27bf767c381509174e"
+          sha256: "32355c100a68c0dd448d7ed4afb3e4fc44c0df674dd60d27bf767c381509174e"
       amd64:
         firecracker:
-          url: "${BUCKET_SCHEME}://${ASSET_BUCKET_NAME}/firecracker-assets/amd64/448af3d4e59b22c2987f7df94c213ad40fb53a10d437e42b5ee6c4fce7c29ecc"
-          sha256: "448af3d4e59b22c2987f7df94c213ad40fb53a10d437e42b5ee6c4fce7c29ecc"
+          url: "${BUCKET_SCHEME}://${ASSET_BUCKET_NAME}/firecracker-assets/amd64/7319bdf6204fede870227497ab1a3342af42c02c6692ca65e7c293ef1f3dad08"
+          sha256: "7319bdf6204fede870227497ab1a3342af42c02c6692ca65e7c293ef1f3dad08"
+        kernel:
+          url: "${BUCKET_SCHEME}://${ASSET_BUCKET_NAME}/firecracker-assets/amd64/643096c1fabf0fbbda1d03c100b9e86b4e6965fd5a01d3c6fb9e8c0ecb7fbfc9"
+          sha256: "643096c1fabf0fbbda1d03c100b9e86b4e6965fd5a01d3c6fb9e8c0ecb7fbfc9"
