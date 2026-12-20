@@ -146,6 +146,25 @@ message WorkerSandboxClass {
   // +k8s:maxItems=32
   // +k8s:listType=atomic
   repeated WorkerSandboxRuntime restorable_runtimes = 3;
+
+  // Capabilities this worker declares it can restore for this sandbox class.
+  //
+  // +k8s:optional
+  WorkerCapabilities declared_capabilities = 4;
+}
+
+// WorkerCapabilities declares opaque internal capability tokens supported by
+// a worker's sandbox class. Mirrors ateapi.WorkerCapabilities and is validated
+// by the same rules.
+message WorkerCapabilities {
+  // Set of opaque capability tokens (for example, "erofs-v1"). Order as sent
+  // does not matter: ate-api-server sorts tokens before recording them.
+  //
+  // +k8s:optional
+  // +k8s:maxItems=64
+  // +k8s:listType=set
+  // +k8s:eachVal=+k8s:format=k8s-short-name
+  repeated string supported = 1;
 }
 
 // WorkerSandboxRuntime is one runtime a worker runs for the class of its
@@ -702,21 +721,24 @@ message ImageVolumeSource {
   string reference = 1;
 }
 
-// ActorMetadataField selects one identity field of the actor.
+// ActorMetadataField selects one metadata field of the actor.
 enum ActorMetadataField {
   ACTOR_METADATA_FIELD_UNSPECIFIED = 0;
   ACTOR_METADATA_FIELD_NAME = 1;
   ACTOR_METADATA_FIELD_ATESPACE = 2;
   ACTOR_METADATA_FIELD_UID = 3;
+  // ACTOR_METADATA_FIELD_ACTIVATION_UID is the activation_uid of the
+  // RunRequest or RestoreRequest that started the actor.
+  ACTOR_METADATA_FIELD_ACTIVATION_UID = 4;
   // Keep this in sync with the maximums on fields of this type.
 }
 
-// ActorMetadataItem projects one actor identity field to one file at the
+// ActorMetadataItem projects one actor metadata field to one file at the
 // given path, relative to the root of the enclosing system-info volume.
 message ActorMetadataItem {
   // +k8s:required
   // +k8s:minimum=1
-  // +k8s:maximum=3 # keep this in sync with the ActorMetadataField enum
+  // +k8s:maximum=4 # keep this in sync with the ActorMetadataField enum
   ActorMetadataField field = 1;
 
   // path must be a clean relative Unix path; the rule is shared with the
@@ -729,8 +751,8 @@ message ActorMetadataItem {
   string path = 2;
 }
 
-// ActorMetadataDataSource projects the actor's identity fields to files, one
-// per item. Values are written raw with no trailing newline.
+// ActorMetadataDataSource projects fields of the actor's metadata to files,
+// one per item. Values are written raw with no trailing newline.
 message ActorMetadataDataSource {
   // items must not project the same field twice.
   //
@@ -1078,6 +1100,19 @@ message SnapshotReport {
   // object storage. Set only in ActorSnapshotState.latest_durable, and only
   // when this atelet wrote it.
   google.protobuf.Timestamp durable_complete_time = 3;
+
+  // Capabilities required to restore this snapshot. Persisted per snapshot in
+  // snapshot-state.json across CommitLocal, CommitDurable, CommitPromoted, and
+  // detach so retried Checkpoint responses return the same tokens.
+  SnapshotCapabilities capabilities = 4;
+}
+
+// SnapshotCapabilities declares opaque internal capability tokens required to
+// restore a snapshot. Mirrors ateapi.SnapshotCapabilities; ate-api-server
+// validates these tokens on receipt via apivalidation.ValidateSnapshotCapabilities.
+message SnapshotCapabilities {
+  // Set of opaque capability tokens required by the snapshot's data or format.
+  repeated string required = 1;
 }
 
 // ActorSnapshotState is what atelet holds for one actor on this node.

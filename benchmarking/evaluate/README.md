@@ -2,8 +2,9 @@
 
 `evaluate` judges a finished benchmark run against CEL conditions declared in
 its test entry, and returns the verdicts as a `Report`.
-Depends on [`cel-expr-python`](https://github.com/cel-expr/cel-python) and
-[pydantic](https://docs.pydantic.dev/) (`requirements.txt`, Python 3.11 or later).
+Depends on [`cel-expr-python`](https://github.com/cel-expr/cel-python),
+[pydantic](https://docs.pydantic.dev/), and [jinja2](https://jinja.palletsprojects.com/)
+(`requirements.txt`, Python 3.11 or later).
 
 ## Model
 
@@ -13,8 +14,9 @@ Depends on [`cel-expr-python`](https://github.com/cel-expr/cel-python) and
 - A **variable** is one source query: `{name, source, source_cfg}`. Its values
   are exposed to CEL as a map under `<variable>` (`<variable>.<value>`, or
   `<variable>["<value>"]` when `<value>` contains dots or CEL keywords).
-- A **condition** is `{name, cel}`: a [CEL](https://cel.dev/) boolean
-  expression over the variables.
+- A **condition** is `{name, cel, alerts?}`: a [CEL](https://cel.dev/) boolean
+  expression over the variables, with optional alert actions to fire when the
+  condition does not pass (`fail` or `invalid`).
 - An **evaluation** is a named set of variables and conditions, AND-ed: it
   `fail`s if any condition failed, else is `invalid` if any condition or
   variable is invalid, else `pass`es. Evaluations are judged independently, with no hierarchy between
@@ -42,7 +44,12 @@ checks two envelope health gates:
       source: run_results
       source_cfg: {metric: server_summary, measurements: [working_set_node_max_gb]}
     conditions:
-    - {name: failure_rate, cel: "trial.aggregate_failure_ratio <= 0.001"}
+    - name: failure_rate
+      cel: "trial.aggregate_failure_ratio <= 0.001"
+      alerts:
+      - action: exit_err
+        contexts: ["*"]
+        message: "failure ratio {{trial.aggregate_failure_ratio}} exceeded 0.001"
     - {name: worker_memory, cel: "server.working_set_node_max_gb < 0.85 * trial.allocatable_ram_gb"}
 ```
 
@@ -80,6 +87,15 @@ checks two envelope health gates:
   `true == 1.0`) evaluate to `false` and `true` without raising an error. Float
   division inside a condition follows IEEE-754 (`1.0 / 0.0` produces `+Inf`
   and `0.0 / 0.0` produces `NaN`).
+
+### Alerts
+
+Each condition accepts an optional `alerts:` list of `{action, message, contexts?, config?}` items:
+
+- `action`: non-empty string naming an `AlarmBell` action in the orchestrator (for example `exit_err`, or a custom action loaded via `--alarm-bells`).
+- `message`: [Jinja2](https://jinja.palletsprojects.com/) template rendered once with the evaluation's variables (`{{var.key}}`, `{{var["key"]}}`, filters, and arithmetic; reference specific keys rather than bare `{{var}}`) when the condition does not pass (`not passed`). Syntax and referenced variable names are checked when evaluations load. `{%` and `{#` are Jinja2 delimiters, so escape them or wrap literal text in `{% raw %}...{% endraw %}`. At evaluation time, an invalid variable renders as `<invalid>` and a missing or null value renders as `<missing>`. Jinja2 filters like `default` treat invalid variables and absent keys (but not null values) as undefined, and a runtime render error falls back to `<template> (render error: ...)`.
+- `contexts`: non-empty list of context names matching `--context` in the orchestrator; defaults to `["*"]` (matches every context, including omitted `--context`).
+- `config`: optional JSON mapping passed to the action handler; defaults to `{}`.
 
 ## Sources
 
@@ -273,10 +289,10 @@ of the 1-user run's medians.
         - {name: ref_wall_ms, cel: "round(percentile(one_user.lines.filter(t, !t.failed).map(t, t.wall_ms), 50.0), 3)"}
         - {name: trials, cel: "stats.lines.filter(l, l.metric == 'trial_summary')"}
         - {name: cores, cel: "trials[size(trials) - 1].measurements.allocatable_cores"}
-        - {name: run_async, cel: "stats.lines.exists(l, has(l.metric) && l.metric == 'grpc_SuspendActorAsync')"}
-        - {name: run_sync, cel: "stats.lines.exists(l, has(l.metric) && l.metric == 'grpc_SuspendActor')"}
-        - {name: one_async, cel: "one_user_stats.lines.exists(l, has(l.metric) && l.metric == 'grpc_SuspendActorAsync')"}
-        - {name: one_sync, cel: "one_user_stats.lines.exists(l, has(l.metric) && l.metric == 'grpc_SuspendActor')"}
+        - {name: run_async, cel: "stats.lines.exists(l, has(l.metric) && l.metric in ['grpc_SuspendActorAsync', 'grpc_SuspendActorAsyncFirstSuspend'])"}
+        - {name: run_sync, cel: "stats.lines.exists(l, has(l.metric) && l.metric in ['grpc_SuspendActor', 'grpc_SuspendActorFirstSuspend'])"}
+        - {name: one_async, cel: "one_user_stats.lines.exists(l, has(l.metric) && l.metric in ['grpc_SuspendActorAsync', 'grpc_SuspendActorAsyncFirstSuspend'])"}
+        - {name: one_sync, cel: "one_user_stats.lines.exists(l, has(l.metric) && l.metric in ['grpc_SuspendActor', 'grpc_SuspendActorFirstSuspend'])"}
         - {name: run_mode, cel: "run_async && run_sync ? 'mixed' : (run_async ? 'async' : (run_sync ? 'sync' : ''))"}
         - {name: one_mode, cel: "one_async && one_sync ? 'mixed' : (one_async ? 'async' : (one_sync ? 'sync' : ''))"}
         - {name: good, cel: "done.filter(t, !t.failed && t.resume_max_ms <= 1500.0 && t.ttfe_max_ms <= 1000.0 && t.cel_ms <= 1.5 * ref_cel_ms && t.wall_ms <= 1.5 * ref_wall_ms)"}
@@ -341,8 +357,12 @@ load test, the runner loads them and runs the
 sources' `init`, so a config error is in `logs.txt` from the start. As its
 last step after the run, it runs the queries, writes `evaluation.json` (a
 config error goes there too), uploads it with the run's other files, appends
-the rows to `stats.jsonl`, and logs one line per evaluation. `status.json` and
-the exit code don't change: an evaluation never fails a run.
+the rows to `stats.jsonl`, and logs one line per evaluation. `status.json`
+records `alerts` (every fired alert) and `evaluation_error`
+if evaluations failed to load or run, and `runner.py` writes it to
+`--status-configmap` when set. The runner exit code is still unaffected by
+evaluation verdicts. The orchestrator dispatches matching alerts and handles
+evaluation errors (see the [automation README](../automation/README.md#alerts)).
 
 The orchestrator passes every run of one invocation the same `--run-ts`,
 which names where the run is stored, so the runner's `run_of(test)` returns the
@@ -380,6 +400,7 @@ if any had a config error). `--tests-file` needs PyYAML.
 | file | |
 |---|---|
 | `config.py` | loads and validates an `evaluations` block (pydantic models) |
+| `template.py` | Jinja2 alert message validation and rendering |
 | `cel_env.py` | shared CEL environment, helpers (`round`, `percentile`), and evaluation |
 | `evaluator.py` | runs the source hooks and judges a run into a `Report`, which writes `evaluation.json` and the `stats.jsonl` rows |
 | `sources/` | the hooks (`base.py`) and the sources |
@@ -390,6 +411,6 @@ if any had a config error). `--tests-file` needs PyYAML.
 ## Tests
 
 ```sh
-hack/verify/benchmarking-python.sh   # as CI runs them; or, with requirements.txt installed:
+hack/test-benchmarking-python.sh   # as CI runs them; or, with requirements.txt installed:
 cd benchmarking/evaluate && python3 -m unittest discover -s unit_tests
 ```

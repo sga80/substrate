@@ -80,7 +80,7 @@ def append(api, stats=STATS_CSV):
         jsonl.write_text('{"metric": "grpc_ResumeActor"}\n')
         stats_csv.write_text(stats)
         out = io.StringIO()
-        with mock.patch.object(phase_breakdown, "_load_kube_config", return_value=True), \
+        with mock.patch.object(phase_breakdown, "load_kube_config", return_value=True), \
              mock.patch.object(phase_breakdown.client, "CoreV1Api", return_value=api), \
              contextlib.redirect_stdout(out):
             n = phase_breakdown.append_phase_breakdown(
@@ -113,6 +113,14 @@ class PhaseBreakdownTest(unittest.TestCase):
         self.assertIn("a node log was rotated", output)
         summary = next(e for e in entries if e["metric"] == "phase_breakdown_summary")
         self.assertEqual(summary["measurements"]["locust_ResumeActor_failures"], "0")
+
+    def test_first_cycle_rows_count_toward_their_base_row(self):
+        api = fake_api({"ate-system": ATELET, "benchmark-workloads": ATEWORKER})
+        _, entries, output = append(api, stats=STATS_CSV + "grpc,ResumeActorAfterFirstSuspend,4,1\n")
+        self.assertIn("Warning: locust made 4 successful ResumeActor requests", output)
+        summary = next(e for e in entries if e["metric"] == "phase_breakdown_summary")
+        self.assertEqual(summary["measurements"]["locust_ResumeActor"], "5")
+        self.assertEqual(summary["measurements"]["locust_ResumeActor_failures"], "1")
 
     def test_requests_that_never_reached_atelet_are_not_owed_a_record(self):
         # 5 requests, 4 failed client-side: only 1 successful one reached atelet.

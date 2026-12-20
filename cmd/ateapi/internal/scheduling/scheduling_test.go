@@ -17,9 +17,12 @@ package scheduling
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
+	"sync"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/internal/hardware"
 	"go.ate.dev/substrate/internal/resources"
@@ -90,13 +93,82 @@ func TestSchedule(t *testing.T) {
 			wantPod: "w-2",
 		},
 		{
-			name: "node restriction is a hard constraint",
+			name: "preferred node wins over a less loaded worker elsewhere",
 			fleet: fleet{
-				worker("w-a", "gvisor", "node-a", tierTwo),
-				worker("w-b", "gvisor", "node-b", tierTwo),
+				worker("w-a", "gvisor", "node-a", tierTwo, withMaxActors(4)),
+				worker("w-b", "gvisor", "node-b", tierTwo, withMaxActors(4), assigned("demo", "other")),
 			},
-			constraints: Constraints{RequiredNodes: []string{"node-b"}},
+			constraints: Constraints{PreferredNode: "node-b"},
 			wantPod:     "w-b",
+		},
+		{
+			name: "full preferred node falls back to another node at MinFidelity",
+			fleet: fleet{
+				worker("w-pref", "gvisor", "node-a", tierTwo, withRuntimes(sandboxRuntime("gvisor", "amd64", "old")), assigned("demo", "other")),
+				worker("w-other", "gvisor", "node-b", tierTwo, withRuntimes(sandboxRuntime("gvisor", "amd64", "new"))),
+			},
+			constraints: Constraints{
+				SandboxClass:    "gvisor",
+				SnapshotRuntime: hardware.NewRequirement(sandboxRuntime("gvisor", "amd64", "old")),
+				MinFidelity:     ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
+				PreferredNode:   "node-a",
+			},
+			wantPod:      "w-other",
+			wantFidelity: ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
+		},
+		{
+			name: "full preferred node falls back to a ROOTFS worker on the same node",
+			fleet: fleet{
+				worker("w-memory", "gvisor", "node-a", tierTwo, withRuntimes(sandboxRuntime("gvisor", "amd64", "old")), assigned("demo", "other")),
+				worker("w-rootfs", "gvisor", "node-a", tierTwo, withRuntimes(sandboxRuntime("gvisor", "amd64", "new"))),
+			},
+			constraints: Constraints{
+				SandboxClass:    "gvisor",
+				SnapshotRuntime: hardware.NewRequirement(sandboxRuntime("gvisor", "amd64", "old")),
+				MinFidelity:     ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
+				PreferredNode:   "node-a",
+			},
+			wantPod:      "w-rootfs",
+			wantFidelity: ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
+		},
+		{
+			name: "preferred node with only ROOTFS falls back to MEMORY on another node",
+			fleet: fleet{
+				worker("w-pref-rootfs", "gvisor", "node-a", tierTwo, withRuntimes(sandboxRuntime("gvisor", "amd64", "new"))),
+				worker("w-other-memory", "gvisor", "node-b", tierTwo, withRuntimes(sandboxRuntime("gvisor", "amd64", "old"))),
+			},
+			constraints: Constraints{
+				SandboxClass:    "gvisor",
+				SnapshotRuntime: hardware.NewRequirement(sandboxRuntime("gvisor", "amd64", "old")),
+				MinFidelity:     ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
+				PreferredNode:   "node-a",
+			},
+			wantPod:      "w-other-memory",
+			wantFidelity: ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
+		},
+		{
+			name: "actor larger than preferred node fits a full worker elsewhere yields ErrNoCapacity",
+			fleet: fleet{
+				worker("w-small", "gvisor", "node-a", tierTwo, withCapacity(1000, 1<<30)),
+				worker("w-full", "gvisor", "node-b", tierTwo, withMaxActors(2), withCapacity(4000, 4<<30),
+					assignedFor("demo", "other", resources.CPUMemory(3000, 0))),
+			},
+			constraints: Constraints{
+				PreferredNode: "node-a",
+				Limits:        resources.CPUMemory(2000, 0),
+			},
+		},
+		{
+			name: "actor larger than every worker across nodes yields ErrDoesNotFit",
+			fleet: fleet{
+				worker("w-small-a", "gvisor", "node-a", tierTwo, withCapacity(1000, 1<<30)),
+				worker("w-small-b", "gvisor", "node-b", tierTwo, withCapacity(1000, 1<<30)),
+			},
+			constraints: Constraints{
+				PreferredNode: "node-a",
+				Limits:        resources.CPUMemory(2000, 0),
+			},
+			wantDoesNotFit: true,
 		},
 		{
 			name: "nil selectors match everything",
@@ -543,6 +615,137 @@ func TestSchedule(t *testing.T) {
 	}
 }
 
+func TestSchedule_RequiredCapabilities(t *testing.T) {
+	amd64A := sandboxRuntime("gvisor", "amd64", "bundle-a")
+	amd64B := sandboxRuntime("gvisor", "amd64", "bundle-b")
+	reqCaps := NewCapabilityRequirement([]string{"erofs-v1", "block-v2"})
+
+	tests := []struct {
+		name           string
+		fleet          fleet
+		constraints    Constraints
+		wantPod        string
+		wantDoesNotFit bool
+	}{
+		{
+			name: "selects worker matching both runtime and capabilities",
+			fleet: fleet{
+				worker("w-no-caps", "gvisor", "node-a", nil, withRuntimes(amd64A)),
+				worker("w-capable", "gvisor", "node-b", nil, withRuntimes(amd64A), withCapabilities("block-v2", "erofs-v1")),
+			},
+			constraints: Constraints{
+				SandboxClass:         "gvisor",
+				SnapshotRuntime:      hardware.NewRequirement(amd64A),
+				RequiredCapabilities: reqCaps,
+			},
+			wantPod: "w-capable",
+		},
+		{
+			name: "fallback relaxes runtime while enforcing required capabilities",
+			fleet: fleet{
+				worker("w-no-caps", "gvisor", "node-a", nil, withRuntimes(amd64A)),
+				worker("w-capable-other-rt", "gvisor", "node-b", nil, withRuntimes(amd64B), withCapabilities("erofs-v1", "block-v2")),
+			},
+			constraints: Constraints{
+				SandboxClass:         "gvisor",
+				SnapshotRuntime:      hardware.NewRequirement(amd64A),
+				MinFidelity:          ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
+				RequiredCapabilities: reqCaps,
+			},
+			wantPod: "w-capable-other-rt",
+		},
+		{
+			name: "returns ErrNoCapacity when non-draining worker lacks required capabilities",
+			fleet: fleet{
+				worker("w-old", "gvisor", "node-a", nil, withRuntimes(amd64A), withCapabilities("erofs-v1")),
+			},
+			constraints: Constraints{
+				SandboxClass:         "gvisor",
+				SnapshotRuntime:      hardware.NewRequirement(amd64A),
+				RequiredCapabilities: reqCaps,
+			},
+		},
+		{
+			name: "returns ErrNoCapacity when only capable worker is draining",
+			fleet: fleet{
+				worker("w-draining", "gvisor", "node-a", nil, withRuntimes(amd64A), withCapabilities("erofs-v1", "block-v2"), withState(ateapi.WorkerState_WORKER_STATE_DRAINING)),
+				worker("w-old", "gvisor", "node-b", nil, withRuntimes(amd64A)),
+			},
+			constraints: Constraints{
+				SandboxClass:         "gvisor",
+				RequiredCapabilities: reqCaps,
+			},
+		},
+		{
+			name: "returns ErrNoCapacity when capable worker exists but is full",
+			fleet: fleet{
+				worker("w-capable-full", "gvisor", "node-a", nil, withRuntimes(amd64A), withCapabilities("erofs-v1", "block-v2"), withMaxActors(1), assigned("demo", "a")),
+				worker("w-old-free", "gvisor", "node-b", nil, withRuntimes(amd64A)),
+			},
+			constraints: Constraints{
+				SandboxClass:         "gvisor",
+				RequiredCapabilities: reqCaps,
+			},
+		},
+		{
+			name: "returns ErrNoCapacity when capable worker exists but is unavailable",
+			fleet: fleet{
+				worker("w-capable-unavail", "gvisor", "node-a", nil, withRuntimes(amd64A), withCapabilities("erofs-v1", "block-v2"), withState(ateapi.WorkerState_WORKER_STATE_UNAVAILABLE)),
+				worker("w-old-free", "gvisor", "node-b", nil, withRuntimes(amd64A)),
+			},
+			constraints: Constraints{
+				SandboxClass:         "gvisor",
+				RequiredCapabilities: reqCaps,
+			},
+		},
+		{
+			name: "returns ErrDoesNotFit when capable worker is too small",
+			fleet: fleet{
+				worker("w-capable-small", "gvisor", "node-a", nil, withCapacity(1000, 1<<30), withCapabilities("erofs-v1", "block-v2")),
+				worker("w-old-big", "gvisor", "node-b", nil, withCapacity(4000, 8<<30)),
+			},
+			constraints: Constraints{
+				SandboxClass:         "gvisor",
+				RequiredCapabilities: reqCaps,
+				Limits:               resources.CPUMemory(2000, 2<<30),
+			},
+			wantDoesNotFit: true,
+		},
+		{
+			name: "returns ErrNoCapacity when no worker matches sandbox class",
+			fleet: fleet{
+				worker("w-microvm", "microvm", "node-a", nil),
+			},
+			constraints: Constraints{
+				SandboxClass:         "gvisor",
+				RequiredCapabilities: reqCaps,
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := New(tc.fleet, WithIntn(firstIntn))
+			got, err := s.Schedule(context.Background(), tc.constraints)
+			if tc.wantPod != "" {
+				if err != nil {
+					t.Fatalf("Schedule() error = %v, want worker %q", err, tc.wantPod)
+				}
+				if got.Worker.GetWorkerPod() != tc.wantPod {
+					t.Fatalf("Schedule() = %q, want %q", got.Worker.GetWorkerPod(), tc.wantPod)
+				}
+				return
+			}
+			if !errors.Is(err, ErrNoCapacity) {
+				t.Fatalf("Schedule() error = %v, want ErrNoCapacity", err)
+			}
+			if got := errors.Is(err, ErrDoesNotFit); got != tc.wantDoesNotFit {
+				t.Fatalf("Schedule() error = %v, ErrDoesNotFit = %t, want %t", err, got, tc.wantDoesNotFit)
+			}
+		})
+	}
+}
+
 func TestRegistered(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -576,7 +779,7 @@ func TestApplies(t *testing.T) {
 		{
 			name:   "satisfies all constraints",
 			worker: worker("w", "gvisor", "node-a", map[string]string{"tier": "1", "workload": "a"}),
-			constraints: Constraints{TemplateSelector: tierSel, RequiredNodes: []string{"node-a"},
+			constraints: Constraints{TemplateSelector: tierSel,
 				ActorSelector: workloadSel},
 			want: true,
 		},
@@ -631,10 +834,10 @@ func TestApplies(t *testing.T) {
 			want:        false,
 		},
 		{
-			name:        "node restriction excludes",
+			name:        "preferred node does not exclude another node",
 			worker:      worker("w", "gvisor", "node-b", nil),
-			constraints: Constraints{RequiredNodes: []string{"node-a"}},
-			want:        false,
+			constraints: Constraints{PreferredNode: "node-a"},
+			want:        true,
 		},
 		{
 			name:   "AND of template and actor selectors match",
@@ -823,6 +1026,17 @@ func withCapacity(cpuMilli, memBytes int64) func(*ateapi.Worker) {
 	}
 }
 
+func withCapabilities(caps ...string) func(*ateapi.Worker) {
+	return func(w *ateapi.Worker) {
+		if len(caps) == 0 {
+			return
+		}
+		w.Status.SandboxClasses[0].DeclaredCapabilities = &ateapi.WorkerCapabilities{
+			Supported: caps,
+		}
+	}
+}
+
 // The two questions are separate because a caller re-validating a worker that
 // already holds the actor must not be told the placement is illegal just
 // because the actor it is asking about filled the worker up.
@@ -986,5 +1200,87 @@ func TestHasRoomBooksRuntimeOverhead(t *testing.T) {
 	}
 	if !s.HasRoom(roomy, constraints) {
 		t.Error("HasRoom() = false with room for the actor and its overhead, want true")
+	}
+}
+
+// TestFilterReusedBuffer verifies filter() ignores whatever is already in
+// the buffer it gets.
+func TestFilterReusedBuffer(t *testing.T) {
+	full := worker("w-full", "gvisor", "node-0", map[string]string{"pool": "a"}, assigned("demo", "other"))
+	only := worker("w-only", "gvisor", "node-0", map[string]string{"pool": "a"})
+	shrunk := fleet{full, only}
+	miss := Constraints{TemplateSelector: labels.SelectorFromSet(labels.Set{"pool": "missing"})}
+
+	for _, tc := range []struct {
+		name        string
+		constraints Constraints
+		want        []int32
+	}{
+		{name: "full scan", constraints: Constraints{}, want: []int32{1}},
+		{name: "preferred node fallback", constraints: Constraints{PreferredNode: "node-missing"}, want: []int32{1}},
+		{name: "no match", constraints: miss, want: []int32{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Existing buffer. 0 index points to w-full, which isn't eligible for scheduling
+			// 10 and 20 indices are out of bounds in a two-worker fleet.
+			buf := []int32{0, 10, 20}
+			got, _ := filter(buf, shrunk, tc.constraints)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("filter() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestScheduleSafeConcurrentPoolReuse runs concurrent Schedule calls that share
+// scheduler.pool across mixed constraints to make sure buffers are safely shared.
+func TestScheduleSafeConcurrentPoolReuse(t *testing.T) {
+	miss := Constraints{TemplateSelector: labels.SelectorFromSet(labels.Set{"pool": "missing"})}
+	ctx := context.Background()
+	large := make(fleet, 32)
+	for i := range large {
+		node := fmt.Sprintf("node-%d", i%4)
+		large[i] = worker(fmt.Sprintf("w-%d", i), "gvisor", node, map[string]string{"pool": "a"})
+	}
+	s := New(large)
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for g := range 16 {
+		wg.Go(func() {
+			for i := range 50 {
+				switch (g + i) % 4 {
+				case 0:
+					if _, err := s.Schedule(ctx, Constraints{}); err != nil {
+						errs <- fmt.Errorf("full scan: %w", err)
+						return
+					}
+				case 1:
+					p, err := s.Schedule(ctx, Constraints{PreferredNode: "node-2"})
+					if err != nil {
+						errs <- fmt.Errorf("preferred node: %w", err)
+						return
+					}
+					if p.Worker.GetNodeName() != "node-2" {
+						errs <- fmt.Errorf("preferred node = %s, want node-2", p.Worker.GetNodeName())
+						return
+					}
+				case 2:
+					if _, err := s.Schedule(ctx, Constraints{PreferredNode: "node-missing"}); err != nil {
+						errs <- fmt.Errorf("preferred node fallback: %w", err)
+						return
+					}
+				case 3:
+					if _, err := s.Schedule(ctx, miss); !errors.Is(err, ErrNoCapacity) {
+						errs <- fmt.Errorf("miss = %v, want ErrNoCapacity", err)
+						return
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
 	}
 }

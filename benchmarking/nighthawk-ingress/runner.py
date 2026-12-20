@@ -66,14 +66,19 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--tag", required=True, help="Tag for this run (commit sha)")
     p.add_argument(
         "--dest",
-        required=True,
-        help="Root destination (gs://bucket/path or local path)",
+        default=None,
+        help="Root destination (gs://bucket/path or local path); omit to skip uploads",
     )
     p.add_argument(
         "--run-ts",
         type=int,
         default=None,
         help="Unix seconds that name where the run is stored, shared by every run of one invocation. Default: now",
+    )
+    p.add_argument(
+        "--status-configmap",
+        default=None,
+        help="If set, write status.json and (when within 1 MiB) stats.jsonl to this ConfigMap in the benchmarking namespace.",
     )
     p.add_argument("--envoy-cpu", required=True, type=int, dest="envoy_cpu")
     p.add_argument("--actors", type=int, default=100)
@@ -224,7 +229,7 @@ def main() -> None:
         f"{args.dest.rstrip('/')}/runs/{args.name}"
         f"/run_date={stored_at.strftime('%Y-%m-%d')}/run_ts={int(stored_at.timestamp())}"
         f"/run_tag={args.tag}"
-    )
+    ) if args.dest else None
 
     logs_path = work_dir / "logs.txt"
     spec_path = work_dir / "spec.textproto"
@@ -240,7 +245,7 @@ def main() -> None:
     service_proc = None
 
     with open(logs_path, "w") as logs:
-        log_run_config(args, prefix, logs)
+        log_run_config(args, prefix or "(none, uploads skipped)", logs)
         auth_mode = os.environ.get("ATE_ATEAPI_CLIENT_AUTH", "cert")
         stub = actors.ateapi_stub(auth_mode)
         try:
@@ -326,30 +331,53 @@ def main() -> None:
                 )
 
     converged = adaptive_exit == 0 and testing_stage_parsed
-    status_path.write_text(
-        json.dumps(
-            {
-                "adaptive_client_exit_code": adaptive_exit,
-                "converged": converged,
-                "actors_created": len(actor_names),
-            }
+    status_json = json.dumps(
+        {
+            "adaptive_client_exit_code": adaptive_exit,
+            "converged": converged,
+            "actors_created": len(actor_names),
+        }
+    )
+    status_path.write_text(status_json)
+
+    upload_failures = (
+        output_mod.upload_files(
+            [
+                status_path,
+                logs_path,
+                spec_path,
+                output_path,
+                results_path,
+                stats_path,
+                capacity_path,
+            ],
+            prefix,
         )
+        if prefix
+        else []
     )
 
-    upload_failures = output_mod.upload_files(
-        [
-            status_path,
-            logs_path,
-            spec_path,
-            output_path,
-            results_path,
-            stats_path,
-            capacity_path,
-        ],
-        prefix,
-    )
+    configmap_failed = False
+    if args.status_configmap:
+        try:
+            stats_jsonl = (
+                stats_path.read_text(encoding="utf-8") if stats_path.exists() else None
+            )
+            output_mod.write_status_configmap(args.status_configmap, status_json, stats_jsonl)
+            print(
+                f"Wrote status ConfigMap {output_mod.STATUS_CONFIGMAP_NAMESPACE}/{args.status_configmap}",
+                flush=True,
+            )
+        except Exception as e:
+            print(
+                f"Error: failed to write status ConfigMap "
+                f"{output_mod.STATUS_CONFIGMAP_NAMESPACE}/{args.status_configmap}: {e}",
+                file=sys.stderr,
+                flush=True,
+            )
+            configmap_failed = True
 
-    sys.exit(0 if (converged and not upload_failures) else 1)
+    sys.exit(0 if (converged and not upload_failures and not configmap_failed) else 1)
 
 
 if __name__ == "__main__":

@@ -45,6 +45,7 @@ import (
 	"go.ate.dev/substrate/cmd/atelet/internal/filecachegc"
 	"go.ate.dev/substrate/cmd/atelet/internal/snapshottracker"
 	"go.ate.dev/substrate/cmd/atelet/internal/sparsefile"
+	"go.ate.dev/substrate/cmd/atelet/internal/trash"
 	"go.ate.dev/substrate/cmd/atelet/internal/trustbundle"
 	"go.ate.dev/substrate/internal/actorlock"
 	"go.ate.dev/substrate/internal/apierror"
@@ -81,7 +82,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
-	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/reflection"
 	"google.golang.org/grpc/status"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -94,7 +95,6 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/clock"
-	"k8s.io/utils/lru"
 )
 
 var (
@@ -156,7 +156,8 @@ func main() {
 	if err := serverboot.SetLogLevel(*logLevelFlag); err != nil {
 		serverboot.Fatal(ctx, "Invalid --log-level", err)
 	}
-	if _, err := preview.New(*previewFlags...); err != nil {
+	previewGates, err := preview.New(*previewFlags...)
+	if err != nil {
 		serverboot.Fatal(ctx, "Invalid --preview", err)
 	}
 	if err := pprofCfg.Validate(); err != nil {
@@ -418,6 +419,15 @@ func main() {
 	// once the gRPC server has drained, so background snapshot work keeps
 	// running while in-flight RPCs finish.
 	trackerCtx, stopTracker := context.WithCancel(ctx)
+	// Always run the reaper's background startup sweep so rolling back to a
+	// release with GateAsyncTrash off still drains leftover .trash entries
+	// without blocking startup or RPCs. On a wedged filesystem, a stuck entry
+	// ties up only its background worker and shutdown remains bounded by waitCtx.
+	trashReaper := trash.New(trackerCtx)
+	var asyncTrash *trash.Reaper
+	if previewGates.IsEnabled(preview.GateAsyncTrash) {
+		asyncTrash = trashReaper
+	}
 	store := &trackerStore{}
 	snapshots := snapshottracker.New(trackerCtx, store, clock.RealClock{},
 		snapshottracker.WithBootCheck(localSnapshotBootCheck(bootID)),
@@ -430,7 +440,8 @@ func main() {
 		snapshottracker.WithInstruments(trackerInstruments),
 		snapshottracker.WithReporter(&trackerReporter{workers: workerService}),
 		snapshottracker.WithReportWorkers(*snapshotReportWorkers),
-		snapshottracker.WithReportGiveUpAfter(*snapshotReportGiveUpAfter))
+		snapshottracker.WithReportGiveUpAfter(*snapshotReportGiveUpAfter),
+		snapshottracker.WithTrashReaper(asyncTrash))
 	// The runtimes this node's workers advertise, read by Run and Restore.
 	// Loaded from disk before anything serves, so a runtime a worker
 	// registered before a restart resolves at once; the worker sandbox
@@ -454,10 +465,12 @@ func main() {
 		volPlugins,
 		systemInfoVolumes,
 		snapshots,
+		asyncTrash,
 		workerService,
 		bootID,
 	)
 	store.s = wmService
+	trashReaper.Start(ateletpath.ActorsTrashDir(), ateletpath.SnapshotsTrashDir())
 	snapshots.Start()
 	go systemInfoVolumes.run(ctx)
 
@@ -536,7 +549,12 @@ func main() {
 		serverboot.Fatal(ctx, "Failed to restrict credential broker socket", err)
 	}
 
-	workerFacingSrv := grpc.NewServer(grpc.Creds(credentials.NewTLS(workerFacingTLS)))
+	// Workers keep one connection open. Aging it out makes them redial and
+	// present rotated credentials, and the grace lets in-flight RPCs finish.
+	workerFacingSrv := grpc.NewServer(
+		grpc.Creds(credentials.NewTLS(workerFacingTLS)),
+		grpc.KeepaliveParams(keepalive.ServerParameters{MaxConnectionAge: 10 * time.Minute, MaxConnectionAgeGrace: time.Minute}),
+	)
 
 	ateletpb.RegisterWorkerSupportServer(workerFacingSrv, &workerSupportServer{
 		workers: workerService,
@@ -566,12 +584,16 @@ func main() {
 		serverboot.Fatal(ctx, "Failed to serve", err)
 	}
 	<-drainDone
+	workerDialer.Close()
 	stopTracker()
 	// Workers stop once their operations see the cancellation. The bound keeps
 	// one that does not from holding atelet past its telemetry flushes.
 	waitCtx, cancelWait := context.WithTimeout(ctx, 30*time.Second)
 	if err := snapshots.Wait(waitCtx); err != nil {
 		slog.WarnContext(ctx, "Background snapshot work did not stop in time; exiting anyway", slog.Any("err", err))
+	}
+	if err := trashReaper.Wait(waitCtx); err != nil {
+		slog.WarnContext(ctx, "Background trash cleanup did not stop in time; exiting anyway", slog.Any("err", err))
 	}
 	cancelWait()
 	slog.InfoContext(ctx, "Shutdown complete")
@@ -745,6 +767,8 @@ type Atelet struct {
 
 	// snapshots tracks each actor's snapshots on this node.
 	snapshots *snapshottracker.Tracker
+	// actorDirs resets and removes per-actor directories through trash.
+	actorDirs *actordirs.Manager
 	// actorLocks serializes lifecycle RPCs per actor.
 	actorLocks actorlock.Locks
 	// workerActorJWTs mints the JWT every snapshot transfer carries.
@@ -794,6 +818,7 @@ func NewService(
 	volumePlugins map[string]volume.VolumePluginWorkerPlane,
 	systemInfoVolumes *systemInfoVolumeRefresher,
 	snapshots *snapshottracker.Tracker,
+	trashReaper *trash.Reaper,
 	workers ateapi.WorkerServiceClient,
 	bootID string,
 ) *Atelet {
@@ -812,6 +837,7 @@ func NewService(
 		volumePlugins:      volumePlugins,
 		systemInfoVolumes:  systemInfoVolumes,
 		snapshots:          snapshots,
+		actorDirs:          actordirs.New(trashReaper),
 		workerActorJWTs:    newWorkerActorJWTs(workers),
 		bootID:             bootID,
 		checkpointTimeout:  defaultCheckpointTimeout,
@@ -874,7 +900,7 @@ func (s *Atelet) Run(ctx context.Context, req *ateletpb.RunRequest) (resp *atele
 	}()
 
 	s.systemInfoVolumes.Deregister(actorUID)
-	if err := actordirs.ResetActorDirsKeepingVolumes(actorUID); err != nil {
+	if err := s.actorDirs.ResetActorDirsKeepingVolumes(ctx, actorUID); err != nil {
 		return nil, status.Errorf(codes.Canceled, "while resetting actor dirs: %v", err)
 	}
 
@@ -895,7 +921,7 @@ func (s *Atelet) Run(ctx context.Context, req *ateletpb.RunRequest) (resp *atele
 			s.systemInfoVolumes.DeregisterOwned(registration)
 		}
 	}()
-	if registration, err = s.systemInfoVolumes.Register(actorUID, actorRef, systemInfoVolumesFor(actorUID, req.GetSpec())); err != nil {
+	if registration, err = s.systemInfoVolumes.Register(actorUID, actorRef, req.GetActivationUid(), systemInfoVolumesFor(actorUID, req.GetSpec())); err != nil {
 		return nil, err
 	}
 	containerSpecs, err := s.prepareOCIBundles(ctx, actorUID, req.GetSpec())
@@ -912,10 +938,11 @@ func (s *Atelet) Run(ctx context.Context, req *ateletpb.RunRequest) (resp *atele
 		return nil, err
 	}
 
-	client, err := s.dialWorker(ctx, req.GetWorkerPodUid())
+	client, release, err := s.dialWorker(req.GetWorkerPodUid())
 	if err != nil {
 		return nil, err
 	}
+	defer release()
 
 	spec, err := buildWorkerWorkloadSpec(req.GetSpec(), containerSpecs)
 	if err != nil {
@@ -1093,10 +1120,11 @@ func (s *Atelet) Checkpoint(ctx context.Context, req *ateletpb.CheckpointRequest
 
 	checkpointDir := ateletpath.CheckpointStateDir(actorUID)
 
-	client, err := s.dialWorker(opCtx, req.GetWorkerPodUid())
+	client, release, err := s.dialWorker(req.GetWorkerPodUid())
 	if err != nil {
 		return nil, err
 	}
+	defer release()
 
 	// Tell worker to take the checkpoint and delete containers. worker reports the
 	// exact files it wrote so we ship precisely that set (gVisor's image files,
@@ -1119,6 +1147,7 @@ func (s *Atelet) Checkpoint(ctx context.Context, req *ateletpb.CheckpointRequest
 		ActorDirs:             ateletpath.ActorDirs(actorUID),
 	})
 	dWorker = time.Since(tWorker)
+	release()
 	if err != nil {
 		// TODO(#3046): Worker should classify checkpoint failures that left
 		// the workload intact as retriable.
@@ -1126,7 +1155,12 @@ func (s *Atelet) Checkpoint(ctx context.Context, req *ateletpb.CheckpointRequest
 	}
 	// The snapshot commits on this node once worker has written it, in either
 	// upload mode.
-	snap := snapshottracker.SnapshotRef{Snapshot: req.GetSnapshot(), CommitTime: time.Now(), Actor: actorRef}
+	snap := snapshottracker.SnapshotRef{
+		Snapshot:             req.GetSnapshot(),
+		CommitTime:           time.Now(),
+		Actor:                actorRef,
+		RequiredCapabilities: resp.GetCapabilities().GetRequired(),
+	}
 
 	s.systemInfoVolumes.Deregister(actorUID)
 
@@ -1233,12 +1267,13 @@ func (s *Atelet) cleanUpAfterCheckpoint(ctx context.Context, req *ateletpb.Check
 	// in-place path: that leaves the whole checkpoint window with no local snapshot
 	// while LocalSnapshotInfo still names the pruned one, and a crash there strands
 	// the actor for good (before the background upload completes, the actor has no
-	// uploaded copy for resume to fall back to, RequiredNodes pins it to this node,
-	// and nothing clears the field).
+	// uploaded copy for resume to fall back to, ateapi resumes it on this node or
+	// detaches it first, which needs the local snapshot, and nothing clears the
+	// field).
 	//
 	// Best-effort: if this fails, the actor's next checkpoint or terminate
 	// prunes again.
-	if err := snapshottracker.PruneLocalCheckpoints(ctx, actorUID, s.snapshots.LocalSnapshotsToKeep(actorUID)...); err != nil {
+	if err := s.snapshots.PruneLocalCheckpoints(ctx, actorUID, s.snapshots.LocalSnapshotsToKeep(actorUID)...); err != nil {
 		slog.WarnContext(ctx, "failed to prune superseded local checkpoints",
 			slog.Any("actor", resources.ActorRef{Atespace: req.GetAtespace(), Name: req.GetActorName()}), slog.Any("err", err))
 	}
@@ -1249,11 +1284,11 @@ func (s *Atelet) cleanUpAfterCheckpoint(ctx context.Context, req *ateletpb.Check
 
 	// Note: we do not crash the actor if resetting the directory fails.
 	if keepLocal {
-		if err := actordirs.ResetActorDirs(actorUID); err != nil {
+		if err := s.actorDirs.ResetActorDirs(ctx, actorUID); err != nil {
 			return fmt.Errorf("while resetting actor dirs: %w", err)
 		}
 	} else {
-		if err := actordirs.RemoveActorFilesExceptState(actorUID); err != nil {
+		if err := s.actorDirs.RemoveActorFilesExceptState(ctx, actorUID); err != nil {
 			return fmt.Errorf("while removing actor files: %w", err)
 		}
 	}
@@ -1695,7 +1730,7 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 	// Canceled so ate-api-server retries instead of crashing the actor. A
 	// failure here points at atelet or the node's disk, not the actor.
 	s.systemInfoVolumes.Deregister(actorUID)
-	if err := actordirs.ResetActorDirsKeepingVolumes(actorUID); err != nil {
+	if err := s.actorDirs.ResetActorDirsKeepingVolumes(ctx, actorUID); err != nil {
 		return nil, status.Errorf(codes.Canceled, "while resetting actor dirs: %v", err)
 	}
 	// A restore may bring another runtime than the one staged here before,
@@ -1817,7 +1852,7 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 			prepFailedPhase = ateattr.SnapshotPhaseSandboxAssets
 			return err
 		}
-		if registration, err = s.systemInfoVolumes.Register(actorUID, actorRef, systemInfoVolumesFor(actorUID, req.GetSpec())); err != nil {
+		if registration, err = s.systemInfoVolumes.Register(actorUID, actorRef, req.GetActivationUid(), systemInfoVolumesFor(actorUID, req.GetSpec())); err != nil {
 			prepFailedPhase = ateattr.SnapshotPhaseOCIUnpack
 			return err
 		}
@@ -1851,10 +1886,11 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 		return nil, mountErr
 	}
 
-	client, err := s.dialWorker(ctx, req.GetWorkerPodUid())
+	client, release, err := s.dialWorker(req.GetWorkerPodUid())
 	if err != nil {
 		return nil, err
 	}
+	defer release()
 
 	// Tell worker to do runsc create + runsc restore for the sandbox and all
 	// application containers.
@@ -2080,12 +2116,12 @@ func (s *Atelet) Terminate(ctx context.Context, req *ateletpb.TerminateRequest) 
 	if err := s.snapshots.Forget(actorUID); err != nil {
 		return nil, fmt.Errorf("failed to delete snapshot state during terminate (actor: %s, actorUID: %s): %w", actorRef, actorUID, err)
 	}
-	if err := snapshottracker.PruneLocalCheckpoints(ctx, actorUID); err != nil {
+	if err := s.snapshots.PruneLocalCheckpoints(ctx, actorUID); err != nil {
 		return nil, fmt.Errorf("failed to prune local checkpoints during terminate (actor: %s, actorUID: %s): %w", actorRef, actorUID, err)
 	}
 
 	// Reclaim the actor's directories on the node
-	if err := actordirs.RemoveActorDirs(actorUID); err != nil {
+	if err := s.actorDirs.RemoveActorDirs(ctx, actorUID); err != nil {
 		return nil, fmt.Errorf("failed to remove actor directories during terminate (actor: %s, actorUID: %s): %w", actorRef, actorUID, err)
 	}
 	s.restoreFailures.reset(actorUID)
@@ -2149,10 +2185,11 @@ func (s *Atelet) terminateWorkloadOnWorker(ctx context.Context, req *ateletpb.Te
 		return fmt.Errorf("failed to ensure sandbox assets during terminate (actor: %s, actorUID: %s): %w", actorRef, actorUID, err)
 	}
 
-	client, err := s.dialWorker(ctx, workerPodUID)
+	client, release, err := s.dialWorker(workerPodUID)
 	if err != nil {
 		return fmt.Errorf("failed to dial worker for terminate (actor: %s, actorUID: %s): %w", actorRef, actorUID, err)
 	}
+	defer release()
 
 	spec, err := buildWorkerWorkloadSpec(req.GetSpec(), nil)
 	if err != nil {
@@ -2294,14 +2331,14 @@ func (s *Atelet) prepareOCIBundles(
 	return containerSpecs, nil
 }
 
-// dialWorker opens (or reuses) the gRPC connection to the target worker
-// pod and returns a worker client.
-func (s *Atelet) dialWorker(ctx context.Context, workerPodUID string) (ateworkerpb.WorkerClient, error) {
-	conn, err := s.workerDialer.DialWorkerPod(ctx, workerPodUID)
+// dialWorker opens (or reuses) a pooled gRPC connection to the target worker
+// pod and returns a worker client along with an idempotent release function.
+func (s *Atelet) dialWorker(workerPodUID string) (ateworkerpb.WorkerClient, func(), error) {
+	conn, release, err := s.workerDialer.DialWorkerPod(workerPodUID)
 	if err != nil {
-		return nil, fmt.Errorf("while getting worker conn for %s: %w", workerPodUID, err)
+		return nil, nil, fmt.Errorf("while getting worker conn for %s: %w", workerPodUID, err)
 	}
-	return ateworkerpb.NewWorkerClient(conn), nil
+	return ateworkerpb.NewWorkerClient(conn), release, nil
 }
 
 // buildWorkerWorkloadSpec projects the atelet-facing workload spec onto
@@ -2406,64 +2443,6 @@ func toWorkerWakeupProbe(in *ateletpb.WakeupProbe) *ateworkerpb.WakeupProbe {
 	}
 	out.TimeoutSeconds = in.GetTimeoutSeconds()
 	return out
-}
-
-type WorkerDialer struct {
-	// mu makes the lookup, create and insert in DialWorkerPod atomic, so
-	// concurrent dials for a pod share one conn. NewClient does no I/O, so
-	// holding mu across it is cheap.
-	mu    sync.Mutex
-	conns *lru.Cache
-}
-
-// newWorkerDialer builds a dialer whose cache closes the connections it
-// evicts. A conn pushed out of the LRU without Close is not reclaimed: grpc
-// keeps most of its goroutines and buffers alive for the life of the process
-// (the channel idle timeout parks only one of them). Closing on eviction can
-// fail an RPC still in flight on a conn that aged to the LRU tail, but that
-// failure is visible and retryable, unlike the leak.
-//
-// TODO: Consider pool semantics instead of a cache: a conn evicted for
-// capacity would drain — close only once its last in-flight RPC finishes
-// (e.g. refcounted checkout/release) — rather than being closed out from
-// under a caller. Worth revisiting if the retryable eviction failures show
-// up in practice.
-func newWorkerDialer(size int) *WorkerDialer {
-	return &WorkerDialer{
-		conns: lru.NewWithEvictionFunc(size, func(_ lru.Key, value interface{}) {
-			value.(*grpc.ClientConn).Close()
-		}),
-	}
-}
-
-// workerSocketPath resolves a pod UID to the worker socket atelet dials. A
-// variable because the real path is rooted at the node's BasePath, which a
-// test cannot serve on.
-var workerSocketPath = nodepath.WorkerSocketPath
-
-func (d *WorkerDialer) DialWorkerPod(ctx context.Context, podUID string) (*grpc.ClientConn, error) {
-	key := podUID
-
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
-	connAny, ok := d.conns.Get(key)
-	if ok {
-		return connAny.(*grpc.ClientConn), nil
-	}
-
-	conn, err := grpc.NewClient(
-		"unix://"+workerSocketPath(podUID),
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithStatsHandler(otelgrpc.NewClientHandler()),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("while creating atelet gRPC client connection: %w", err)
-	}
-
-	d.conns.Add(key, conn)
-
-	return conn, nil
 }
 
 // resetSandboxAssetsDir empties the actor's sandbox assets dir for Restore

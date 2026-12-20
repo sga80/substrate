@@ -16,6 +16,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -23,14 +24,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"go.ate.dev/substrate/internal/actoridjwt"
 )
 
 func TestHTTPHandlerDefaultsToEmptyHealthz(t *testing.T) {
@@ -143,12 +148,48 @@ func TestHTTPSTestResponseUsesHTTP11AndVerifiedIdentity(t *testing.T) {
 	}
 }
 
+type logWatcher struct {
+	target string
+	once   sync.Once
+	seen   chan struct{}
+
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func newLogWatcher(target string) *logWatcher {
+	return &logWatcher{target: target, seen: make(chan struct{})}
+}
+
+func (w *logWatcher) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	n, err := w.buf.Write(p)
+	matched := strings.Contains(w.buf.String(), w.target)
+	w.mu.Unlock()
+	if matched {
+		w.once.Do(func() { close(w.seen) })
+	}
+	return n, err
+}
+
+func (w *logWatcher) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
 func TestHTTPHandlerFetch(t *testing.T) {
 	server := startOriginServer(t, newHTTPHandler(""), "", "")
 	client := &http.Client{Timeout: 2 * time.Second}
 
-	t.Run("waits for full POST body before responding 200", func(t *testing.T) {
+	t.Run("logs receipt before body EOF and waits for full POST body before responding 200", func(t *testing.T) {
+		logs := newLogWatcher("testserver http: received POST /fetch")
+		prevOut := log.Writer()
+		log.SetOutput(logs)
+		t.Cleanup(func() { log.SetOutput(prevOut) })
+
 		pr, pw := io.Pipe()
+		defer pw.Close()
 		req, err := http.NewRequest(http.MethodPost, server.httpURL+"/fetch", pr)
 		if err != nil {
 			t.Fatal(err)
@@ -167,6 +208,13 @@ func TestHTTPHandlerFetch(t *testing.T) {
 		if _, err := pw.Write([]byte("part1")); err != nil {
 			t.Fatal(err)
 		}
+
+		select {
+		case <-logs.seen:
+		case <-time.After(time.Second):
+			t.Fatalf("POST /fetch did not log receipt before body EOF; logs: %q", logs.String())
+		}
+
 		select {
 		case res := <-done:
 			t.Fatalf("POST /fetch responded before body EOF: resp=%v, err=%v", res.resp, res.err)
@@ -200,6 +248,80 @@ func TestHTTPHandlerFetch(t *testing.T) {
 			t.Errorf("GET /fetch status = %d, want %d", resp.StatusCode, http.StatusMethodNotAllowed)
 		}
 	})
+}
+
+func TestHTTPHandlerExchangesTokens(t *testing.T) {
+	client := &http.Client{Timeout: 2 * time.Second}
+	now := time.Now().Unix()
+	jwtWith := func(claims map[string]any) string {
+		payload, err := json.Marshal(claims)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return "e30." + base64.RawURLEncoding.EncodeToString(payload) + ".sig"
+	}
+	jwt := func(sub string, aud ...string) string {
+		return jwtWith(map[string]any{
+			"sub": sub,
+			"aud": aud,
+			"iat": now,
+			"exp": now + 600,
+			"actor.ate.dev": actoridjwt.WireSubstrateClaims{
+				ActorUID: "uid-1",
+			},
+		})
+	}
+	for _, tt := range []struct {
+		name       string
+		path       string
+		mutate     func(url.Values)
+		wantStatus int
+		wantBody   string
+	}{
+		{"issues a token naming JWT claims, exchange fields, and sequence", "/token", nil, http.StatusOK, `"access_token":"exchanged.sts.example.api.example.actor/ns/a.ttl=600.read.uid=uid-1.` + tokenTypeAccessToken + `.seq=1"`},
+		{"echoes resource and tenant when present", "/token", func(v url.Values) { v.Set("resource", "https://api.example/v1"); v.Set("tenant", "t1") }, http.StatusOK, `"access_token":"exchanged.sts.example.api.example.actor/ns/a.ttl=600.read.uid=uid-1.https://api.example/v1.` + tokenTypeAccessToken + `.t1.seq=1"`},
+		{"accepts omitted requested_token_type", "/token", func(v url.Values) { v.Del("requested_token_type") }, http.StatusOK, `"access_token":"exchanged.sts.example.api.example.actor/ns/a.ttl=600.read.uid=uid-1.seq=1"`},
+		{"rejects a JWT with no aud", "/token", func(v url.Values) { v.Set("subject_token", jwt("actor/ns/a")) }, http.StatusBadRequest, `"error":"invalid_grant"`},
+		{"rejects a JWT with no sub", "/token", func(v url.Values) { v.Set("subject_token", jwt("", "sts.example")) }, http.StatusBadRequest, `"error":"invalid_grant"`},
+		{"rejects an expired JWT", "/token", func(v url.Values) {
+			v.Set("subject_token", jwtWith(map[string]any{"sub": "actor/ns/a", "aud": []string{"sts.example"}, "iat": now - 600, "exp": now - 1}))
+		}, http.StatusBadRequest, `"error":"invalid_grant"`},
+		{"rejects a JWT with empty header or signature", "/token", func(v url.Values) { v.Set("subject_token", ".e30.") }, http.StatusBadRequest, `"error":"invalid_grant"`},
+		{"rejects another subject token type", "/token", func(v url.Values) { v.Set("subject_token_type", "urn:ietf:params:oauth:token-type:id_token") }, http.StatusBadRequest, `"error":"invalid_request"`},
+		{"rejects another requested token type", "/token", func(v url.Values) { v.Set("requested_token_type", tokenTypeJWT) }, http.StatusBadRequest, `"error":"invalid_request"`},
+		{"rejects a subject_token that is not a JWT", "/token", func(v url.Values) { v.Set("subject_token", "opaque") }, http.StatusBadRequest, `"error":"invalid_grant"`},
+		{"rejects another grant type", "/token", func(v url.Values) { v.Set("grant_type", "client_credentials") }, http.StatusBadRequest, `"error":"invalid_request"`},
+		{"invalid-grant error route", "/token/invalid-grant", nil, http.StatusBadRequest, `"error":"invalid_grant"`},
+		{"invalid-request error route", "/token/invalid-request", nil, http.StatusBadRequest, `"error":"invalid_request"`},
+		{"unavailable error route", "/token/unavailable", nil, http.StatusServiceUnavailable, `"error":"temporarily_unavailable"`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server := startOriginServer(t, newHTTPHandler(""), "", "")
+			form := url.Values{
+				"grant_type":           {grantTypeTokenExchange},
+				"subject_token":        {jwt("actor/ns/a", "sts.example")},
+				"subject_token_type":   {tokenTypeJWT},
+				"requested_token_type": {tokenTypeAccessToken},
+				"audience":             {"api.example"},
+				"scope":                {"read"},
+			}
+			if tt.mutate != nil {
+				tt.mutate(form)
+			}
+			resp, err := client.PostForm(server.httpURL+tt.path, form)
+			if err != nil {
+				t.Fatalf("POST %s: %v", tt.path, err)
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != tt.wantStatus || !strings.Contains(string(body), tt.wantBody) {
+				t.Errorf("POST %s = %d %s, want %d with %s", tt.path, resp.StatusCode, body, tt.wantStatus, tt.wantBody)
+			}
+		})
+	}
 }
 
 func TestHTTPServesCleartextBesideTLS(t *testing.T) {

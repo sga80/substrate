@@ -38,7 +38,12 @@ import sys
 import time
 import traceback
 
-from nighthawk_common.output import upload_files, write_artifacts
+from nighthawk_common.output import (
+    STATUS_CONFIGMAP_NAMESPACE,
+    upload_files,
+    write_artifacts,
+    write_status_configmap,
+)
 from nighthawk_common.spec import spec_dict_to_textproto
 from spec import (
     DEFAULT_CONCURRENCY,
@@ -67,12 +72,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--name", required=True)
     p.add_argument("--tag", required=True)
-    p.add_argument("--dest", required=True)
+    p.add_argument("--dest", default=None)
     p.add_argument(
         "--run-ts",
         type=int,
         default=None,
         help="Unix seconds that name where the run is stored, shared by every run of one invocation. Default: now",
+    )
+    p.add_argument(
+        "--status-configmap",
+        default=None,
+        help="If set, write status.json and (when within 1 MiB) stats.jsonl to this ConfigMap in the benchmarking namespace.",
     )
     p.add_argument("--mode", required=True, choices=sorted(MODE_URIS))
     p.add_argument("--envoy-cpu", required=True, type=int, dest="envoy_cpu")
@@ -123,8 +133,9 @@ def main(argv: list[str] | None = None) -> int:
     prefix = (
         f"{args.dest.rstrip('/')}/runs/{args.name}"
         f"/run_date={stored_at.strftime('%Y-%m-%d')}/run_ts={int(stored_at.timestamp())}/run_tag={args.tag}"
-    )
-    print(f"Uploading to {prefix}", flush=True)
+    ) if args.dest else None
+    if prefix:
+        print(f"Uploading to {prefix}", flush=True)
     logs_path = work_dir / "logs.txt"
     spec_path = work_dir / "spec.textproto"
     output_path = work_dir / "output.textproto"
@@ -171,19 +182,20 @@ def main(argv: list[str] | None = None) -> int:
         failures.append(f"{type(exc).__name__}: {exc}")
 
     # Upload before the exit decision, so a failed run keeps its artifacts.
-    failures += upload_files(
-        [
-            logs_path,
-            spec_path,
-            output_path,
-            results_path,
-            stats_path,
-            capacity_path,
-        ],
-        prefix,
-    )
+    if prefix:
+        failures += upload_files(
+            [
+                logs_path,
+                spec_path,
+                output_path,
+                results_path,
+                stats_path,
+                capacity_path,
+            ],
+            prefix,
+        )
     # status.json is last, so it names the uploads that failed before it.
-    status_path.write_text(
+    status_json = (
         json.dumps(
             {
                 "adaptive_client_exit_code": adaptive_exit,
@@ -194,7 +206,21 @@ def main(argv: list[str] | None = None) -> int:
         )
         + "\n"
     )
-    failures += upload_files([status_path], prefix)
+    status_path.write_text(status_json)
+    if prefix:
+        failures += upload_files([status_path], prefix)
+    if args.status_configmap:
+        try:
+            stats_jsonl = (
+                stats_path.read_text(encoding="utf-8") if stats_path.exists() else None
+            )
+            write_status_configmap(args.status_configmap, status_json, stats_jsonl)
+            print(
+                f"Wrote status ConfigMap {STATUS_CONFIGMAP_NAMESPACE}/{args.status_configmap}",
+                flush=True,
+            )
+        except Exception as e:
+            failures.append(f"failed to write status ConfigMap: {e}")
 
     for reason in failures:
         print(f"Run failed: {reason}", flush=True)

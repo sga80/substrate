@@ -22,7 +22,7 @@ import (
 	"math"
 	"math/bits"
 	"math/rand"
-	"slices"
+	"sync"
 
 	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/internal/hardware"
@@ -52,14 +52,19 @@ type Constraints struct {
 	// when unset.
 	MinFidelity ateapi.SnapshotFidelity
 
+	// RequiredCapabilities is the set of snapshot capabilities the worker's
+	// sandbox class must advertise. Unlike SnapshotRuntime it is never relaxed.
+	RequiredCapabilities CapabilityRequirement
+
 	// TemplateSelector and ActorSelector must both match the worker's labels.
 	TemplateSelector labels.Selector
 	ActorSelector    labels.Selector
 
-	// RequiredNodes, when non-empty, restricts placement to workers running
-	// on one of these nodes. Used when the actor's latest snapshot is local
-	// to specific node VMs.
-	RequiredNodes []string
+	// PreferredNode, when non-empty, is the node that holds the actor's
+	// latest local snapshot. Schedule picks a worker on it that restores
+	// SnapshotRuntime at SNAPSHOT_FIDELITY_MEMORY when one has room, and only
+	// otherwise any worker at MinFidelity.
+	PreferredNode string
 
 	// Limits are the actor's declared resource limits, in the units a Worker
 	// reports its capacity in, so the two subtract.
@@ -127,6 +132,10 @@ type scheduler struct {
 	// intn returns a uniformly distributed random value in [0,n).
 	// Defaults to the global math/rand source
 	intn func(n int) int
+	// pool reuses the candidate-index slices Schedule fills. Elements are
+	// pointer-free indices into workers, so pooled slices need no clearing
+	// and add no GC scan work.
+	pool sync.Pool
 }
 
 // Option configures the Scheduler returned by New.
@@ -140,16 +149,20 @@ func WithIntn(intn func(n int) int) Option {
 
 // New returns a Scheduler placing onto workers reported by source.
 func New(source WorkerSource, opts ...Option) Scheduler {
-	s := &scheduler{source: source, intn: rand.Intn}
+	s := &scheduler{
+		source: source,
+		intn:   rand.Intn,
+		pool:   sync.Pool{New: func() any { return new([]int32) }},
+	}
 	for _, opt := range opts {
 		opt(s)
 	}
 	return s
 }
 
-// Schedule filters the fleet in a single pass for the highest-fidelity
-// candidates with room, samples two at random (power of two choices), and
-// returns the less-loaded one, where load is the higher of actor-slot and
+// Schedule filters the fleet for the highest-fidelity candidates with room
+// (see filter), samples two at random (power of two choices), and returns the
+// less-loaded one, where load is the higher of actor-slot and
 // compute-resource utilization. Spreading across the warm pool avoids hotspots
 // until autoscaling reclaims idle workers.
 func (s *scheduler) Schedule(ctx context.Context, constraints Constraints) (Placement, error) {
@@ -158,34 +171,12 @@ func (s *scheduler) Schedule(ctx context.Context, constraints Constraints) (Plac
 		return Placement{}, fmt.Errorf("while listing workers: %w", err)
 	}
 
-	minFidelity := constraints.effectiveMinFidelity()
-	var (
-		bestFidelity ateapi.SnapshotFidelity
-		candidates   []candidate
-	)
-	for _, worker := range workers {
-		if !matchesStatic(worker, constraints) {
-			continue
-		}
-		rt, fidelity := constraints.SnapshotRuntime.BestRuntime(worker.GetStatus())
-		if fidelity < minFidelity || fidelity < bestFidelity {
-			continue
-		}
-		booking, ok := bookingFor(constraints.Limits, rt.GetActorOverhead())
-		if !ok {
-			continue
-		}
-		cand, ok := checkRoom(worker, booking)
-		if !ok {
-			continue
-		}
-		if fidelity > bestFidelity {
-			bestFidelity = fidelity
-			candidates = candidates[:0]
-		}
-		candidates = append(candidates, cand)
-	}
-
+	buf := s.pool.Get().(*[]int32)
+	candidates, bestFidelity := filter(*buf, workers, constraints)
+	defer func() {
+		*buf = candidates[:0]
+		s.pool.Put(buf)
+	}()
 	if len(candidates) == 0 {
 		if doesNotFit(workers, constraints) {
 			return Placement{}, ErrDoesNotFit
@@ -194,22 +185,79 @@ func (s *scheduler) Schedule(ctx context.Context, constraints Constraints) (Plac
 	}
 	var picked *ateapi.Worker
 	if len(candidates) == 1 {
-		picked = candidates[0].worker
+		picked = workers[candidates[0]]
 	} else {
 		i := s.intn(len(candidates))
 		j := s.intn(len(candidates) - 1)
 		if j >= i {
 			j++
 		}
-		picked = candidates[i].worker
-		if lessLoaded(&candidates[j], &candidates[i]) {
-			picked = candidates[j].worker
+		a := workers[candidates[i]]
+		b := workers[candidates[j]]
+		picked = a
+		if lessLoaded(b, a) {
+			picked = b
 		}
 	}
 	// Computing Booking once on the picked worker avoids storing it on every
 	// candidate in the loop.
 	booking, _ := Booking(picked, constraints)
 	return Placement{Worker: picked, Fidelity: bestFidelity, Booking: booking}, nil
+}
+
+// filter returns the indices into workers that Schedule picks from, appending
+// into buf[:0], and their fidelity. With PreferredNode it scans that node's
+// workers at SNAPSHOT_FIDELITY_MEMORY first, and every worker at MinFidelity
+// only when none of those has room.
+func filter(buf []int32, workers []*ateapi.Worker, constraints Constraints) ([]int32, ateapi.SnapshotFidelity) {
+	if constraints.PreferredNode != "" {
+		// 1. Scan only the workers on PreferredNode. In the common case, one
+		// of them has room, and filter skips the checks on the rest of the
+		// fleet.
+		if candidates, fidelity := scan(buf, workers, constraints, constraints.PreferredNode, ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY); len(candidates) > 0 {
+			return candidates, fidelity
+		}
+	}
+	// 2. Scan every worker at MinFidelity if PreferredNode is unset, or if no
+	// worker on it has room.
+	return scan(buf, workers, constraints, "", constraints.effectiveMinFidelity())
+}
+
+// scan returns the indices of workers that run on node, or on any node when
+// node is empty, meet constraints at minFidelity or higher, and have room,
+// appending into buf[:0]. It keeps only those at the highest fidelity found,
+// and returns that fidelity.
+func scan(buf []int32, workers []*ateapi.Worker, constraints Constraints, node string, minFidelity ateapi.SnapshotFidelity) ([]int32, ateapi.SnapshotFidelity) {
+	var bestFidelity ateapi.SnapshotFidelity
+	candidates := buf[:0]
+	for idx, worker := range workers {
+		if node != "" && worker.GetNodeName() != node {
+			continue
+		}
+		if !matchesStatic(worker, constraints) {
+			continue
+		}
+		rt, fidelity := constraints.SnapshotRuntime.BestRuntime(worker.GetStatus())
+		if fidelity < minFidelity || fidelity < bestFidelity {
+			continue
+		}
+		// The booking stays on the stack because only checkRoom reads it.
+		// Booking builds one again for the worker Schedule picks.
+		memory, ok := bookedMemory(constraints.Limits, rt.GetActorOverhead())
+		if !ok {
+			continue
+		}
+		booking := ateapi.Resources{CpuMillicores: constraints.Limits.GetCpuMillicores(), MemoryBytes: memory}
+		if !checkRoom(worker, &booking) {
+			continue
+		}
+		if fidelity > bestFidelity {
+			bestFidelity = fidelity
+			candidates = candidates[:0]
+		}
+		candidates = append(candidates, int32(idx))
+	}
+	return candidates, bestFidelity
 }
 
 // doesNotFit reports whether at least one registered worker meets constraints,
@@ -245,34 +293,19 @@ func doesNotFit(workers []*ateapi.Worker, constraints Constraints) bool {
 	return eligible
 }
 
-// candidate pairs an eligible worker with its cached compute utilization.
-type candidate struct {
-	worker *ateapi.Worker
-	// resUtil is the worker's dominant compute-resource utilization in [0,1],
-	// or -1 if not yet computed.
-	resUtil float64
-}
-
-func (c *candidate) resourceUtilization() float64 {
-	if c.resUtil < 0 {
-		c.resUtil = workerResourceUtilization(c.worker)
-	}
-	return c.resUtil
-}
-
-// lessLoaded compares dominant utilization — the higher of actor-slot
-// utilization (allocated/capacity) and compute-resource utilization — so either
+// lessLoaded compares dominant utilization, the higher of actor-slot
+// utilization (allocated/capacity) and compute-resource utilization, so either
 // dimension can mark a worker as hot. Ties fall back to actor-slot utilization,
 // then to remaining actor slots.
-func lessLoaded(a, b *candidate) bool {
-	aAlloc := int64(a.worker.GetStatus().GetAllocated().GetActors())
-	bAlloc := int64(b.worker.GetStatus().GetAllocated().GetActors())
+func lessLoaded(a, b *ateapi.Worker) bool {
+	aAlloc := int64(a.GetStatus().GetAllocated().GetActors())
+	bAlloc := int64(b.GetStatus().GetAllocated().GetActors())
 	// checkRoom admits only workers with allocated < capacity, so capacity >= 1.
-	aCap := int64(a.worker.GetStatus().GetCapacity().GetActors())
-	bCap := int64(b.worker.GetStatus().GetCapacity().GetActors())
+	aCap := int64(a.GetStatus().GetCapacity().GetActors())
+	bCap := int64(b.GetStatus().GetCapacity().GetActors())
 
-	aLoad := max(float64(aAlloc)/float64(aCap), a.resourceUtilization())
-	bLoad := max(float64(bAlloc)/float64(bCap), b.resourceUtilization())
+	aLoad := max(float64(aAlloc)/float64(aCap), workerResourceUtilization(a))
+	bLoad := max(float64(bAlloc)/float64(bCap), workerResourceUtilization(b))
 	if aLoad != bLoad {
 		return aLoad < bLoad
 	}
@@ -320,7 +353,7 @@ func Registered(worker *ateapi.Worker) bool {
 }
 
 // matchesStaticAnyState reports whether a registered worker satisfies the
-// non-runtime, non-capacity constraints in any state.
+// non-node, non-runtime, non-capacity constraints in any state.
 func matchesStaticAnyState(worker *ateapi.Worker, constraints Constraints) bool {
 	if !Registered(worker) {
 		return false
@@ -329,7 +362,7 @@ func matchesStaticAnyState(worker *ateapi.Worker, constraints Constraints) bool 
 	if constraints.SandboxClass != "" && workerClass != constraints.SandboxClass {
 		return false
 	}
-	if len(constraints.RequiredNodes) > 0 && !slices.Contains(constraints.RequiredNodes, worker.GetNodeName()) {
+	if !constraints.RequiredCapabilities.WorkerMatches(worker.GetStatus(), workerClass) {
 		return false
 	}
 	set := labels.Set(worker.GetLabels())
@@ -360,8 +393,7 @@ func (s *scheduler) HasRoom(worker *ateapi.Worker, constraints Constraints) bool
 	if !ok {
 		return false
 	}
-	_, ok = checkRoom(worker, booking)
-	return ok
+	return checkRoom(worker, booking)
 }
 
 // Booking is what an actor takes from the worker's capacity: its limits plus
@@ -376,16 +408,25 @@ func bookingFor(limits *ateapi.Resources, overhead *ateapi.RuntimeOverhead) (*at
 	if overhead == nil {
 		return limits, true
 	}
-	limit := limits.GetMemoryBytes()
-	scaled, ok := perGiB(limit, overhead.GetMemoryBytesPerGib())
-	if !ok {
-		return nil, false
-	}
-	memory, ok := sum(limit, overhead.GetMemoryBytes(), scaled)
+	memory, ok := bookedMemory(limits, overhead)
 	if !ok {
 		return nil, false
 	}
 	return &ateapi.Resources{CpuMillicores: limits.GetCpuMillicores(), MemoryBytes: memory}, true
+}
+
+// bookedMemory returns the memory limit plus overhead, and reports false on
+// overflow.
+func bookedMemory(limits *ateapi.Resources, overhead *ateapi.RuntimeOverhead) (int64, bool) {
+	limit := limits.GetMemoryBytes()
+	if overhead == nil {
+		return limit, true
+	}
+	scaled, ok := perGiB(limit, overhead.GetMemoryBytesPerGib())
+	if !ok {
+		return 0, false
+	}
+	return sum(limit, overhead.GetMemoryBytes(), scaled)
 }
 
 // perGiB scales rate bytes per GiB to n bytes, and reports false on overflow.
@@ -420,22 +461,18 @@ func fitsEmpty(worker *ateapi.Worker, want *ateapi.Resources) bool {
 	return resources.Covers(resources.Free(worker.GetStatus().GetCapacity(), nil), want)
 }
 
-func checkRoom(worker *ateapi.Worker, want *ateapi.Resources) (candidate, bool) {
+func checkRoom(worker *ateapi.Worker, want *ateapi.Resources) bool {
 	capacity := worker.GetStatus().GetCapacity()
 	used := worker.GetStatus().GetAllocated()
 
 	// No per-actor size to compare: every assignment costs one, so a worker at
 	// its limit has no room however small the next actor is.
 	if used.GetActors() >= capacity.GetActors() {
-		return candidate{}, false
+		return false
 	}
 
 	if want.GetCpuMillicores() == 0 && want.GetMemoryBytes() == 0 {
-		return candidate{worker: worker, resUtil: -1}, true
+		return true
 	}
-	if !resources.Covers(resources.Free(capacity, used), want) {
-		return candidate{}, false
-	}
-	resUtil := utilization(capacity, used)
-	return candidate{worker: worker, resUtil: resUtil}, true
+	return resources.Covers(resources.Free(capacity, used), want)
 }

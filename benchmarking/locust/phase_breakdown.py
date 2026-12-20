@@ -37,7 +37,7 @@ from cluster_facts import (
     API_TIMEOUT_SECONDS,
     WORKER_POOL_LABEL,
     WORKER_POOL_NAMESPACE,
-    _load_kube_config,
+    load_kube_config,
     _log,
 )
 
@@ -59,6 +59,10 @@ LOG_READ_TIMEOUT_SECONDS = 60
 # records than requests is normal: boomer suspends the actors it created when
 # it shuts down, and those checkpoints are measured like any other.
 LOCUST_OP_NAMES = {"checkpoint": "SuspendActor", "restore": "ResumeActor"}
+# Rows that count toward a LOCUST_OP_NAMES row: GluttonUser and SweperfUser
+# record an actor's first suspend and the resume after it on rows of their own.
+FIRST_CYCLE_NAMES = {"SuspendActorFirstSuspend": "SuspendActor",
+                     "ResumeActorAfterFirstSuspend": "ResumeActor"}
 
 
 class PodLogs:
@@ -123,13 +127,16 @@ def read_pod_logs(v1: client.CoreV1Api, namespace: str, label: str,
 
 
 def locust_request_counts(stats_csv: Path) -> dict[str, tuple[int, int]]:
-    """SuspendActor / ResumeActor (requests, failures) from locust's stats.csv."""
+    """SuspendActor / ResumeActor (requests, failures) from locust's stats.csv,
+    each with its FIRST_CYCLE_NAMES row added."""
     counts: dict[str, tuple[int, int]] = {}
     with open(stats_csv) as f:
         for row in csv.DictReader(f):
-            if row.get("Name") in LOCUST_OP_NAMES.values():
-                counts[row["Name"]] = (int(row.get("Request Count") or 0),
-                                       int(row.get("Failure Count") or 0))
+            name = FIRST_CYCLE_NAMES.get(row.get("Name"), row.get("Name"))
+            if name in LOCUST_OP_NAMES.values():
+                requests, failures = counts.get(name, (0, 0))
+                counts[name] = (requests + int(row.get("Request Count") or 0),
+                                failures + int(row.get("Failure Count") or 0))
     return counts
 
 
@@ -164,7 +171,7 @@ def append_phase_breakdown(jsonl_path: Path, stats_csv: Path, since_seconds: int
     that could not be read if there were any, else to a node log rotated
     during the run. The log says which.
     """
-    if not _load_kube_config(logs):
+    if not load_kube_config(logs):
         return 0
     v1 = client.CoreV1Api()
     rows, parsed, reads = collect_phase_breakdown(v1, since_seconds, logs)

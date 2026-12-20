@@ -66,8 +66,19 @@ type GateInfo struct {
 // Gates should always be named in UpperCamelCase.  Please keep this list
 // sorted alphabetically by value.
 const (
+	// GateActorActivationUIDMetadata controls whether an ActorTemplate may
+	// project ACTOR_METADATA_FIELD_ACTIVATION_UID.
+	GateActorActivationUIDMetadata Gate = "ActorActivationUIDMetadata"
+
 	// GateActorIPv6 controls whether IPv6 is added to actor networks.
 	GateActorIPv6 Gate = "ActorIPv6"
+
+	// GateAsyncTrash controls whether atelet retires actor directories and
+	// superseded local snapshots into per-mount .trash directories for
+	// background removal instead of deleting them synchronously. Even when
+	// disabled, atelet sweeps leftover .trash entries in the background at
+	// startup so rollbacks from a release with AsyncTrash enabled reclaim disk.
+	GateAsyncTrash Gate = "AsyncTrash"
 
 	// GateEgressClientCertificates controls HTTPS egress client authentication.
 	GateEgressClientCertificates Gate = "EgressClientCertificates"
@@ -96,12 +107,28 @@ const All = "ALL"
 // hack/update/codegen.sh after changing this map to update
 // docs/reference/preview-gates.md.
 var realGates = map[Gate]GateInfo{
+	GateActorActivationUIDMetadata: {
+		IntroducedIn: "v1.2",
+		ClientOptIn:  true,
+		Description:  "Lets a systemInfo volume's `actorMetadata` data source project `ACTOR_METADATA_FIELD_ACTIVATION_UID`, which identifies the actor's current run or restore.",
+		Docs: []DocLink{
+			{Title: "SystemInfo Volumes", Path: "api-guide.md#systeminfo-volumes"},
+		},
+	},
 	GateActorIPv6: {
 		IntroducedIn: "v1.1",
 		Description: "Adds IPv6 to actor networks on workers whose Pods have an IPv6 address (required on IPv6-only clusters). " +
 			"Actor networks retain their private IPv4 link for ingress, DNS, and wakeup probes, so applications must listen on IPv4 or a dual-stack socket.",
 		Docs: []DocLink{
 			{Title: "Egress Traffic", Path: "../guides/egress-traffic.md"},
+		},
+	},
+	GateAsyncTrash: {
+		IntroducedIn: "v1.2",
+		Description: "Retires actor directories and superseded local snapshots into per-mount `.trash` directories for background removal instead of deleting them synchronously. " +
+			"Even when disabled, `atelet` sweeps leftover `.trash` entries in the background at startup for rollback safety.",
+		Docs: []DocLink{
+			{Title: "Observability", Path: "../guides/observability.md"},
 		},
 	},
 	GateEgressClientCertificates: {
@@ -132,7 +159,7 @@ var realGates = map[Gate]GateInfo{
 	},
 	GateIngressCache: {
 		IntroducedIn: "v1.1",
-		Description: "Caches `<atespace>/<actor>` to worker IP bindings in `atenet-router` (`--atenet-dataplane=envoy`) so bodiless HTTP requests to warm actors bypass `ext_proc`, " +
+		Description: "Caches `<atespace>/<actor>` to worker IP bindings in `atenet-router` (`--atenet-dataplane=envoy`) so bodiless HTTP requests—and requests with a body that opt in via `x-ate-no-router-replay: true`—bypass `ext_proc`, " +
 			"lowering ingress latency and reducing `ResumeActor` load on `ate-api-server`.",
 		Docs: []DocLink{
 			{Title: "Envoy Substrate Ingress Cache", Path: "../../cmd/dataplane/envoy/dynamic-modules/ingress-cache/README.md"},

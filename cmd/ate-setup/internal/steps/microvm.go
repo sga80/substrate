@@ -35,6 +35,7 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 
@@ -52,12 +53,14 @@ const (
 	// DefaultSandboxClasses is the default value of --sandbox-classes.
 	DefaultSandboxClasses = "gvisor,microvm,firecracker"
 
-	// Keep defaultKataVersion at 4.1.0 or later. Cloud Hypervisor's restore
-	// handshake hangs against virtiofsd v1.13.3 (bundled through Kata 4.0.0),
-	// and Kata 4.1.0 is the first release with virtiofsd v1.14.0's vhost-user
-	// snapshot-restore (REPLY_ACK) fix.
-	defaultKataVersion            = "4.3.1"
-	defaultCloudHypervisorVersion = "v53.0"
+	// Keep defaultKataVersion at 4.4.0 or later:
+	//   - 4.4.0 is the first release shipping kata-static-substrate.
+	//   - 4.1.0+ bundles virtiofsd v1.14.0 with the vhost-user snapshot-restore
+	//     (REPLY_ACK) fix; Cloud Hypervisor's restore handshake hangs against
+	//     virtiofsd v1.13.3 (bundled through Kata 4.0.0), leaving actors stuck
+	//     in STATUS_RESUMING.
+	defaultKataVersion            = "4.4.0"
+	defaultCloudHypervisorVersion = "v53.1"
 	defaultMicroVMReleaseBaseURL  = "https://github.com"
 
 	assetStampFile               = ".asset-versions"
@@ -72,7 +75,7 @@ const (
 
 	kataSharePrefix      = "opt/kata/share/kata-containers/"
 	kataKernelSymlink    = "opt/kata/share/kata-containers/vmlinux.container"
-	kataRootfsSymlink    = "opt/kata/share/kata-containers/kata-containers.img"
+	kataRootfsImage      = "opt/kata/share/kata-containers/kata-containers-substrate.img"
 	kataLibexecVirtiofsd = "opt/kata/libexec/virtiofsd"
 
 	maxMicroVMAssetBytes int64 = 8 << 30
@@ -391,9 +394,9 @@ func microvmAssetsNeedAssemble(outDir, wantStamp string, digests map[string]stri
 	return false, false, nil
 }
 
-// assembleMicroVMAssets downloads the Kata static tarball and Cloud Hypervisor
-// binary for arch from releaseBaseURL into outDir, verifies the SHA-256 digests
-// against digests, and writes the .asset-versions stamp last.
+// assembleMicroVMAssets downloads the Kata guest bundle, virtiofsd, and Cloud
+// Hypervisor binary for arch from releaseBaseURL into outDir, verifies the
+// SHA-256 digests against digests, and writes the .asset-versions stamp last.
 func assembleMicroVMAssets(ctx context.Context, releaseBaseURL, outDir, arch, kataVer, chVer string, digests map[string]string) error {
 	chAsset, err := cloudHypervisorAssetName(arch)
 	if err != nil {
@@ -415,10 +418,17 @@ func assembleMicroVMAssets(ctx context.Context, releaseBaseURL, outDir, arch, ka
 	defer func() { _ = os.RemoveAll(workDir) }()
 
 	baseURL := strings.TrimSuffix(releaseBaseURL, "/")
-	kataURL := fmt.Sprintf("%s/kata-containers/kata-containers/releases/download/%s/kata-static-%s-%s.tar.zst",
+	kataSubstrateURL := fmt.Sprintf("%s/kata-containers/kata-containers/releases/download/%s/kata-static-substrate-%s-%s.tar.zst",
 		baseURL, kataVer, kataVer, arch)
-	log.Infof(">> Downloading kata-static %s (%s)...", kataVer, arch)
-	if err := downloadAndExtractKataAssets(ctx, kataURL, workDir, outDir); err != nil {
+	log.Infof(">> Downloading kata-static-substrate %s (%s)...", kataVer, arch)
+	if err := downloadAndExtractKataGuestAssets(ctx, kataSubstrateURL, workDir, outDir); err != nil {
+		return err
+	}
+
+	kataStaticURL := fmt.Sprintf("%s/kata-containers/kata-containers/releases/download/%s/kata-static-%s-%s.tar.zst",
+		baseURL, kataVer, kataVer, arch)
+	log.Infof(">> Downloading virtiofsd from kata-static %s (%s)...", kataVer, arch)
+	if err := downloadAndExtractKataVirtiofsd(ctx, kataStaticURL, workDir, outDir); err != nil {
 		return err
 	}
 
@@ -445,19 +455,28 @@ func assembleMicroVMAssets(ctx context.Context, releaseBaseURL, outDir, arch, ka
 	return nil
 }
 
-func downloadAndExtractKataAssets(ctx context.Context, kataURL, workDir, outDir string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, kataURL, nil)
+func httpGet(ctx context.Context, rawURL string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("while downloading %s: %w", kataURL, err)
+		return nil, fmt.Errorf("while downloading %s: %w", rawURL, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("while downloading %s: unexpected HTTP status %s", rawURL, resp.Status)
+	}
+	return resp, nil
+}
+
+func downloadAndExtractKataGuestAssets(ctx context.Context, kataURL, workDir, outDir string) error {
+	resp, err := httpGet(ctx, kataURL)
+	if err != nil {
+		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("while downloading %s: unexpected HTTP status %s", kataURL, resp.Status)
-	}
 
 	links, err := extractKataTarZst(ctx, resp.Body, workDir)
 	if err != nil {
@@ -470,15 +489,14 @@ func downloadAndExtractKataAssets(ctx context.Context, kataURL, workDir, outDir 
 		mode        fs.FileMode
 	}{
 		{archivePath: kataKernelSymlink, outName: "vmlinux", mode: 0o644},
-		// rootfs.img is attached over virtio-pmem and mounted with DAX (cmd/ateworker-microvm/run.go).
+		// rootfs.img is attached over virtio-pmem and mounted as ext4 with DAX (cmd/ateworker-microvm/run.go).
 		// The image must meet the following requirements:
 		//   - a size that is a multiple of 2 MiB (cloud-hypervisor)
 		//   - partition 1 aligned to the guest page size
-		//   - a filesystem block size equal to the guest page size
-		// The kata-containers.img used here is built for this, and vmlinux.container uses 4 KiB pages.
-		// See https://github.com/kata-containers/kata-containers/blob/main/tools/osbuilder/image-builder/image_builder.sh
-		{archivePath: kataRootfsSymlink, outName: "rootfs.img", mode: 0o644},
-		{archivePath: kataLibexecVirtiofsd, outName: "virtiofsd", mode: 0o755},
+		//   - an ext4 filesystem block size equal to the guest page size
+		// kata-containers-substrate.img is built for this, and vmlinux.container uses 4 KiB pages.
+		// See https://github.com/kata-containers/kata-containers/blob/4.4.0/tools/packaging/guest-image/build_substrate_image.sh
+		{archivePath: kataRootfsImage, outName: "rootfs.img", mode: 0o644},
 	} {
 		resolved := item.archivePath
 		for range 8 {
@@ -502,10 +520,58 @@ func downloadAndExtractKataAssets(ctx context.Context, kataURL, workDir, outDir 
 	return nil
 }
 
+func downloadAndExtractKataVirtiofsd(ctx context.Context, kataURL, workDir, outDir string) error {
+	resp, err := httpGet(ctx, kataURL)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	tmp := filepath.Join(workDir, "virtiofsd")
+	if err := extractKataVirtiofsd(ctx, resp.Body, tmp); err != nil {
+		return fmt.Errorf("while extracting %s: %w", kataURL, err)
+	}
+	return os.Rename(tmp, filepath.Join(outDir, "virtiofsd"))
+}
+
+// extractKataVirtiofsd decompresses a zstd-compressed kata-static tar stream,
+// writes opt/kata/libexec/virtiofsd to dstPath, and stops reading.
+func extractKataVirtiofsd(ctx context.Context, r io.Reader, dstPath string) error {
+	// Concurrency 1 disables background read-ahead so zr.Close returns
+	// immediately after virtiofsd without draining more of the HTTP body.
+	zr, err := zstd.NewReader(bufio.NewReader(r), zstd.WithDecoderConcurrency(1))
+	if err != nil {
+		return fmt.Errorf("creating zstd reader: %w", err)
+	}
+	defer zr.Close()
+
+	tr := tar.NewReader(zr)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			return fmt.Errorf("missing %s in kata archive", kataLibexecVirtiofsd)
+		}
+		if err != nil {
+			return err
+		}
+
+		raw := strings.TrimPrefix(strings.TrimPrefix(hdr.Name, "./"), "/")
+		if strings.TrimPrefix(path.Clean(raw), "/") != kataLibexecVirtiofsd {
+			continue
+		}
+		if hdr.Typeflag != tar.TypeReg {
+			return fmt.Errorf("%s in kata archive has tar type %q, want regular file", kataLibexecVirtiofsd, hdr.Typeflag)
+		}
+		return writeStreamToFile(dstPath, 0o755, tr)
+	}
+}
+
 // extractKataTarZst decompresses a zstd-compressed tar stream, writes regular
-// files under opt/kata/share/kata-containers/ and opt/kata/libexec/virtiofsd
-// into workDir, and returns a map of symlink paths to their cleaned archive
-// targets.
+// files under opt/kata/share/kata-containers/ into workDir, and returns a map
+// of symlink paths to their cleaned archive targets.
 func extractKataTarZst(ctx context.Context, r io.Reader, workDir string) (map[string]string, error) {
 	zr, err := zstd.NewReader(bufio.NewReader(r))
 	if err != nil {
@@ -529,14 +595,14 @@ func extractKataTarZst(ctx context.Context, r io.Reader, workDir string) (map[st
 		}
 
 		raw := strings.TrimPrefix(strings.TrimPrefix(hdr.Name, "./"), "/")
-		if !strings.HasPrefix(raw, kataSharePrefix) && raw != kataLibexecVirtiofsd {
+		if !strings.HasPrefix(raw, kataSharePrefix) {
 			continue
 		}
 		name := strings.TrimPrefix(path.Clean(raw), "/")
 		if !filepath.IsLocal(filepath.FromSlash(name)) {
 			return nil, fmt.Errorf("tar entry %q escapes the extraction directory", hdr.Name)
 		}
-		if !strings.HasPrefix(name, kataSharePrefix) && name != kataLibexecVirtiofsd {
+		if !strings.HasPrefix(name, kataSharePrefix) {
 			continue
 		}
 
@@ -583,18 +649,11 @@ func writeStreamToFile(dstPath string, mode fs.FileMode, r io.Reader) error {
 }
 
 func downloadToFile(ctx context.Context, url, dstPath string, mode fs.FileMode) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	resp, err := httpGet(ctx, url)
 	if err != nil {
 		return err
 	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("while downloading %s: %w", url, err)
-	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("while downloading %s: unexpected HTTP status %s", url, resp.Status)
-	}
 	return writeStreamToFile(dstPath, mode, resp.Body)
 }
 
@@ -605,8 +664,17 @@ func (e *Env) stageMicroVMAssetsToRustfs(ctx context.Context, bucket string, dig
 	if err := e.Kube.RolloutStatus(ctx, kube.KindDeployment, ns, "rustfs", timeout); err != nil {
 		return err
 	}
-	if err := e.Kube.WaitJobComplete(ctx, ns, "rustfs-bucket-init", timeout); err != nil {
-		return err
+	if err := e.Kube.WaitJobsComplete(ctx, ns, "app=rustfs-bucket-init", timeout); err != nil {
+		if !apierrors.IsNotFound(err) {
+			return err
+		}
+		// Clusters installed before v1.2 have an unlabeled rustfs-bucket-init Job.
+		if fallbackErr := e.Kube.WaitJobComplete(ctx, ns, "rustfs-bucket-init", timeout); fallbackErr != nil {
+			if apierrors.IsNotFound(fallbackErr) {
+				return fmt.Errorf("%w; %w", err, fallbackErr)
+			}
+			return fallbackErr
+		}
 	}
 
 	node, err := e.rustfsNodeName(ctx, ns)
@@ -622,7 +690,7 @@ func (e *Env) stageMicroVMAssetsToRustfs(ctx context.Context, bucket string, dig
 	}
 	endpoint := "http://" + net.JoinHostPort(svc.Spec.ClusterIP, "9000")
 
-	// Credentials and region are fixed in manifests/ate-install/kind/rustfs.yaml.
+	// Credentials and region match manifests/ate-install/kind/ate-storage-config.yaml.
 	awsCLIArgs := func(args ...string) []string {
 		return append([]string{
 			"run", "--rm", "-i",

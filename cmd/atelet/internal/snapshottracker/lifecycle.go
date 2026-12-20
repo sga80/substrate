@@ -16,6 +16,7 @@ package snapshottracker
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"go.ate.dev/substrate/internal/apierror"
@@ -98,9 +99,9 @@ func (t *Tracker) CommitDurable(actorUID string, snap SnapshotRef) *ateletpb.Act
 
 // CommittedCheckpointState returns the actor's state for a Checkpoint whose
 // snapshot atelet committed already, and cancels any pending background upload
-// report while a local snapshot is kept. Once LatestLocal is nil, a pending
-// detach report stays due so the actor's state file and directory are removed
-// once the detach report is acknowledged.
+// report while a local snapshot is kept. Once LatestLocal is nil, it makes the
+// detach report due again as Detach does, so the actor's state file and
+// directory are removed once the detach report is acknowledged.
 func (t *Tracker) CommittedCheckpointState(actorUID string) *ateletpb.ActorSnapshotState {
 	t.lock(actorUID)
 	defer t.unlock(actorUID)
@@ -108,7 +109,9 @@ func (t *Tracker) CommittedCheckpointState(actorUID string) *ateletpb.ActorSnaps
 	if a == nil {
 		return &ateletpb.ActorSnapshotState{}
 	}
-	if a.LatestLocal != nil && a.reportDue() {
+	if a.LatestLocal == nil {
+		t.rearmDetachReportLocked(a)
+	} else if a.reportDue() {
 		t.clearReportDueLocked(a)
 	}
 	return t.stateLocked(a)
@@ -160,11 +163,12 @@ func (t *Tracker) CommitPromoted(actorUID string, snap SnapshotRef) *ateletpb.Ac
 		}
 		return t.stateLocked(a)
 	}
-	// Carry over the checkpoint commit time when promoting the tracked
-	// local snapshot. snap.UploadTime is already set by the caller when
-	// it uploaded the snapshot.
+	// Carry over the checkpoint commit time and required capabilities when
+	// promoting the tracked local snapshot. snap.UploadTime is already set by
+	// the caller when it uploaded the snapshot.
 	if sameUUID(a.LatestLocal, &snap) {
 		snap.CommitTime = a.LatestLocal.CommitTime
+		snap.RequiredCapabilities = slices.Clone(a.LatestLocal.RequiredCapabilities)
 	}
 	a.LatestDurable = snap.clone()
 	// A promote with a local snapshot still on the node returns the latest

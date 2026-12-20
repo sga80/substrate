@@ -40,6 +40,8 @@ SEMVER_PRE='^v[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.-]+$'
 # Where the upstream release workflow publishes images (KO_DOCKER_REPO in
 # .github/workflows/release.yaml).
 RELEASE_IMAGE_REPO='ghcr.io/agent-substrate/substrate'
+# Where it publishes the chart (CHART_REPO in the same workflow).
+RELEASE_CHART_REPO='oci://ghcr.io/agent-substrate/substrate/charts'
 
 usage() {
   echo "usage: $0 [--dry-run] <tag>" >&2
@@ -150,6 +152,22 @@ if ! notes="$(api "generating notes" "repos/${REPO}/releases/generate-notes" \
   exit 1
 fi
 
+# The previous release gets its fixes on its own release-X.Y branch as
+# cherry-picks, which are new commits, so GitHub lists their pull requests on
+# main again. Drop the pull requests named in that branch's commit subjects
+# since it left main. A subject that names a pull request for another reason,
+# such as a revert, drops it too. For a patch release both tags are on one
+# branch, so nothing is dropped. Like the committer list below, this reads
+# both tags from the local clone.
+if [[ -n "${previous}" ]]; then
+  fork_point="$(git merge-base "${previous}" "${target}")"
+  shipped="$(git log --format=%s "${fork_point}..${previous}" \
+    | { grep -oE '#[0-9]+' || true; } | tr -d '#' | sort -u)"
+  if [[ -n "${shipped}" ]]; then
+    notes="$(grep -vE "/pull/($(paste -sd'|' - <<<"${shipped}"))\$" <<<"${notes}")"
+  fi
+fi
+
 # Only the upstream release workflow publishes images (see
 # .github/workflows/release.yaml), so only its notes say where they are.
 # docs/dev/releasing.md lists what they cover.
@@ -158,6 +176,9 @@ if [[ "${REPO}" == "${UPSTREAM_REPO}" ]]; then
   notes+="Container images for this release are published as \`${RELEASE_IMAGE_REPO}/<image>:${tag}\`"
   notes+=" for \`linux/amd64\` and \`linux/arm64\`. The images a release publishes are listed in"
   notes+=" [Release images](https://github.com/${REPO}/blob/${tag}/docs/dev/releasing.md#release-images)."
+  notes+=$'\n\n## Chart\n\n'
+  notes+="The Helm chart is published as \`${RELEASE_CHART_REPO}/substrate\` with the preview version \`${tag#v}-preview\`."
+  notes+=" The [chart README](https://github.com/${REPO}/blob/${tag}/charts/substrate/README.md) gives the install steps."
   notes+=$'\n\n## Install\n\n'
   notes+="From a checkout of \`${tag}\`, with Go, install the release images into the current kubectl context."
   notes+=" On GKE, the default \`--sandbox-classes=gvisor,microvm\` downloads microVM guest assets from GitHub and uploads them with \`gcloud\` to \`gs://<bucket>-assets\` (created with atelet read access by \`tools/setup-gcp create bucket\` and \`create iam\` in https://github.com/ai-on-gke/substrate-gke)."
@@ -185,11 +206,12 @@ fi
 
 # GitHub only lists first-time contributors; list everyone, as v0.1.0 did.
 # get-contributors.sh reads the range from the local clone, so both ends must
-# be present locally (the release workflow checks out full history).
+# be present locally (the release workflow checks out full history). It skips
+# the commits of the pull requests dropped above.
 if [[ -n "${previous}" ]]; then
   owner="${REPO%%/*}"
   name="${REPO#*/}"
-  contributors="$(ORG="${owner}" REPO="${name}" \
+  contributors="$(ORG="${owner}" REPO="${name}" SKIP_PRS="${shipped}" \
     "${ROOT}/hack/util/get-contributors.sh" "${previous}..${target}" | tail -n +2)"
   if [[ -n "${contributors}" ]]; then
     notes+=$'\n\n## Committers in this release\n\n'

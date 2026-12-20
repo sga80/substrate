@@ -23,13 +23,13 @@ import (
 	"net"
 	"slices"
 	"strconv"
-	"sync"
 
 	"github.com/spiffe/go-spiffe/v2/bundle/x509bundle"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/spiffe/go-spiffe/v2/svid/x509svid"
 	"go.ate.dev/substrate/internal/atelet"
 	"go.ate.dev/substrate/internal/credbundle"
+	"go.ate.dev/substrate/internal/grpcpool"
 	"go.ate.dev/substrate/internal/installdefaults"
 	"go.ate.dev/substrate/internal/substratex509"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
@@ -38,7 +38,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/client-go/tools/cache"
-	"k8s.io/utils/lru"
 )
 
 // ErrNoAteletOnNode reports that the informer cache holds no atelet pod for
@@ -46,23 +45,16 @@ import (
 // Retryable.
 var ErrNoAteletOnNode = errors.New("no atelet pod found on node")
 
-// ateletConn is a cached connection and the pod IP it was dialed on.
-type ateletConn struct {
-	ip   string
-	conn *grpc.ClientConn
-}
-
 // AteletDialer handles gRPC connections to Atelet pods.
 type AteletDialer struct {
 	ateletIndexer cache.Indexer
 	// getNode, when set, reads a node from the API server. NodeGone uses it to
 	// tell a deleted node from an atelet that is only missing for now.
 	getNode func(ctx context.Context, nodeName string) error
-	// mu makes the lookup, stale eviction and insert in DialForAteletOnNode
-	// atomic, so concurrent callers cannot evict each other's fresh conn.
-	mu sync.Mutex
-	// ateletConns holds one *ateletConn per atelet pod UID.
-	ateletConns *lru.Cache
+	// poolSize caps pooled entries when idle.
+	poolSize int
+	// conns holds pooled gRPC connections keyed by atelet pod UID.
+	conns *grpcpool.Pool[string]
 	// dialCredentials builds the transport credentials used to dial a given
 	// atelet, keyed on the atelet's expected pod UID. Production wires this to
 	// per-atelet mTLS; tests can override it with insecure credentials.
@@ -77,7 +69,8 @@ type DialerOption func(*AteletDialer)
 
 // WithDialCredentials overrides how transport credentials are built for a given
 // atelet pod UID. Tests use it to reach a fake atelet over insecure transport
-// while still exercising the real lookup, dial and connection-cache path.
+// while still exercising the real lookup, dial and connection-pool path. build
+// must be safe for concurrent use.
 func WithDialCredentials(build func(expectedPodUID string) (credentials.TransportCredentials, error)) DialerOption {
 	return func(d *AteletDialer) { d.dialCredentials = build }
 }
@@ -106,21 +99,32 @@ func (d *AteletDialer) NodeGone(ctx context.Context, nodeName string) (bool, err
 	return len(atelets) == 0, nil
 }
 
+// DefaultAteletConnPoolSize is the default maximum number of pooled atelet
+// gRPC connections kept when idle.
+const DefaultAteletConnPoolSize = 4096
+
+// WithConnPoolSize overrides the maximum number of pooled atelet gRPC
+// connections kept when idle. size must be at least 1.
+func WithConnPoolSize(size int) DialerOption {
+	return func(d *AteletDialer) { d.poolSize = size }
+}
+
 // WithContextDialer replaces the TCP dial to an atelet's address. Tests use it
 // to serve each node's fake atelet in memory while still exercising the real
-// lookup, dial and connection-cache path.
+// lookup, dial and connection-pool path.
 func WithContextDialer(dial func(ctx context.Context, addr string) (net.Conn, error)) DialerOption {
 	return func(d *AteletDialer) { d.contextDialer = dial }
 }
 
-// NewAteletDialer creates a new AteletDialer. clientBundlePath and serverCAPath
+// NewAteletDialer creates a new AteletDialer. ateletIndexer must carry the
+// indexes registered by AteletInformer. clientBundlePath and serverCAPath
 // are used to build the per-atelet mTLS credentials used for every atelet
 // connection, and ateletSPIFFEID is the identity those credentials expect on
 // the atelet serving cert.
 func NewAteletDialer(ateletIndexer cache.Indexer, ateletSPIFFEID, clientBundlePath, serverCAPath string, opts ...DialerOption) *AteletDialer {
 	d := &AteletDialer{
 		ateletIndexer: ateletIndexer,
-		ateletConns:   newAteletConnCache(1024),
+		poolSize:      DefaultAteletConnPoolSize,
 		dialCredentials: func(expectedPodUID string) (credentials.TransportCredentials, error) {
 			tlsConfig, err := buildTLSConfig(ateletSPIFFEID, clientBundlePath, serverCAPath, expectedPodUID)
 			if err != nil {
@@ -132,63 +136,47 @@ func NewAteletDialer(ateletIndexer cache.Indexer, ateletSPIFFEID, clientBundlePa
 	for _, opt := range opts {
 		opt(d)
 	}
+	d.conns = grpcpool.New(d.poolSize, d.resolveAtelet, d.dialAteletOpts)
 	return d
 }
 
-// newAteletConnCache builds the atelet conn cache, which closes the
-// connections it evicts. A conn pushed out of the LRU without Close is not
-// reclaimed: grpc keeps most of its goroutines and buffers alive for the
-// life of the process. Closing on eviction can fail an RPC still in flight
-// on a conn that aged to the LRU tail, but that failure is visible and
-// retryable, unlike the leak.
-//
-// TODO: Consider pool semantics instead of a cache: a conn evicted for
-// capacity would drain — close only once its last in-flight RPC finishes
-// (e.g. refcounted checkout/release) — rather than being closed out from
-// under a caller. Worth revisiting if the retryable eviction failures show
-// up in practice.
-func newAteletConnCache(size int) *lru.Cache {
-	return lru.NewWithEvictionFunc(size, func(_ lru.Key, value interface{}) {
-		_ = value.(*ateletConn).conn.Close()
-	})
+// Close closes every idle atelet connection and rejects future dials. Active
+// connections close when their callers invoke release.
+func (d *AteletDialer) Close() {
+	d.conns.Close()
 }
 
-// DialForAteletOnNode resolves the single atelet pod on nodeName and dials it
-// with per-atelet pod-UID-pinned credentials, caching the connection by the
-// atelet's pod UID. A pod that keeps its UID but gets a new IP, such as after a
-// node restart, is redialed.
-func (d *AteletDialer) DialForAteletOnNode(nodeName string) (*grpc.ClientConn, error) {
+func (d *AteletDialer) ateletOnNode(nodeName string) (*corev1.Pod, error) {
 	matchingAtelets, err := d.ateletIndexer.ByIndex(byNode, nodeName)
 	if err != nil {
 		return nil, fmt.Errorf("while finding atelet on node %q: %w", nodeName, err)
 	}
-
 	if len(matchingAtelets) == 0 {
 		return nil, fmt.Errorf("%w: %q", ErrNoAteletOnNode, nodeName)
 	}
 	if len(matchingAtelets) > 1 {
 		return nil, fmt.Errorf("found %d atelet pods on node %q, expected 1", len(matchingAtelets), nodeName)
 	}
+	return matchingAtelets[0].(*corev1.Pod), nil
+}
 
-	selectedAtelet := matchingAtelets[0].(*corev1.Pod)
-	if len(selectedAtelet.Status.PodIPs) == 0 {
-		return nil, fmt.Errorf("selected atelet %q has no assigned IPs", selectedAtelet.ObjectMeta.Namespace+"/"+selectedAtelet.ObjectMeta.Name)
+func (d *AteletDialer) resolveAtelet(podUID string) (string, error) {
+	pods, err := d.ateletIndexer.ByIndex(byUID, podUID)
+	if err != nil {
+		return "", fmt.Errorf("while finding atelet pod %q: %w", podUID, err)
 	}
-	ateletKey := string(selectedAtelet.ObjectMeta.UID)
-	ateletIP := selectedAtelet.Status.PodIPs[0].IP
-
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
-	if cached, ok := d.ateletConns.Get(ateletKey); ok {
-		if c := cached.(*ateletConn); c.ip == ateletIP {
-			return c.conn, nil
-		}
-		// Remove closes the stale connection.
-		d.ateletConns.Remove(ateletKey)
+	if len(pods) == 0 {
+		return "", fmt.Errorf("%w: pod with UID %q was deleted", ErrNoAteletOnNode, podUID)
 	}
+	pod := pods[0].(*corev1.Pod)
+	if len(pod.Status.PodIPs) == 0 {
+		return "", fmt.Errorf("selected atelet %q has no assigned IPs", pod.ObjectMeta.Namespace+"/"+pod.ObjectMeta.Name)
+	}
+	return net.JoinHostPort(pod.Status.PodIPs[0].IP, strconv.Itoa(atelet.DefaultPort)), nil
+}
 
-	creds, err := d.dialCredentials(string(selectedAtelet.ObjectMeta.UID))
+func (d *AteletDialer) dialAteletOpts(podUID string) ([]grpc.DialOption, error) {
+	creds, err := d.dialCredentials(podUID)
 	if err != nil {
 		return nil, fmt.Errorf("while building atelet credentials: %w", err)
 	}
@@ -200,17 +188,23 @@ func (d *AteletDialer) DialForAteletOnNode(nodeName string) (*grpc.ClientConn, e
 	if d.contextDialer != nil {
 		dialOpts = append(dialOpts, grpc.WithContextDialer(d.contextDialer))
 	}
-	conn, err := grpc.NewClient(
-		net.JoinHostPort(ateletIP, strconv.Itoa(atelet.DefaultPort)),
-		dialOpts...,
-	)
+	return dialOpts, nil
+}
+
+// DialForAteletOnNode resolves the single atelet pod on nodeName and returns a
+// pooled gRPC connection keyed by its pod UID with pod-UID-pinned credentials,
+// along with an idempotent release function. Callers must call release once
+// their RPC finishes so connections from a closed or over-capacity pool can
+// close. A pod that keeps its UID and gets a new IP, such as after a node
+// restart, is redialed and its old connection closes once idle. Idle
+// connections for deleted or replaced atelet pods stay pooled until LRU
+// eviction or Close.
+func (d *AteletDialer) DialForAteletOnNode(nodeName string) (*grpc.ClientConn, func(), error) {
+	selectedAtelet, err := d.ateletOnNode(nodeName)
 	if err != nil {
-		return nil, fmt.Errorf("while creating atelet gRPC client connection: %w", err)
+		return nil, nil, err
 	}
-
-	d.ateletConns.Add(ateletKey, &ateletConn{ip: ateletIP, conn: conn})
-
-	return conn, nil
+	return d.conns.Acquire(string(selectedAtelet.ObjectMeta.UID))
 }
 
 func buildTLSConfig(ateletSPIFFEID, clientBundlePath, serverCAPath, expectedPodUID string) (*tls.Config, error) {

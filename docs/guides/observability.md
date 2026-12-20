@@ -431,7 +431,7 @@ For the `ate.filecache.*` instruments, one series per cache under `ate.filecache
 The three snapshot labels are orthogonal and mean the same thing on every histogram that carries them:
 * `ate.snapshot.kind`: which snapshot the operation reads or writes. `local` (the copy on the node: an asynchronous suspend writes it, and a resume reads it while the node still has it, whether or not its upload to durable storage has finished. A synchronous suspend is `latest`, but it also keeps a copy on the node, so the resume after it can be `local`), `latest` (a durable snapshot, including a template's golden snapshot), or `boot` (from scratch, so it never appears on the atelet histograms).
 * `ate.snapshot.fidelity`: what state it holds. `volumes`, `rootfs`, or `memory`.
-* `ate.snapshot.phase`: which step was timed. `volume_mount`, `manifest_fetch`, `sandbox_assets`, `download`, `oci_unpack`, `worker_restore` on restore; `sandbox_assets`, `worker_checkpoint`, `persist`, `cleanup` on checkpoint; `total` on both.
+* `ate.snapshot.phase`: which step was timed. `volume_mount`, `manifest_fetch`, `sandbox_assets`, `download`, `oci_unpack`, `worker_restore` on restore; `sandbox_assets`, `worker_checkpoint`, `persist`, `cleanup` on checkpoint (with `--preview=AsyncTrash`, `cleanup` unmounts external volumes and moves superseded local snapshots and actor directories into `.trash` for background removal); `total` on both.
 
 Golden snapshots use `latest` on both control-plane and atelet histograms, so
 the resulting series also includes other durable restores and does not isolate
@@ -445,7 +445,7 @@ The `ate.*` control-plane metric labels are either fixed value sets (operation, 
 
 ### The metric registry
 
-[`docs/metrics/registry/metrics.yaml`](../metrics/registry/metrics.yaml) defines each instrument that the ate system components send, every attribute any signal uses, and the permitted values of each. [`events.yaml`](../metrics/registry/events.yaml) beside it defines the [log events](#the-same-records-over-otlp). Use them as the only source of this data.
+[`docs/metrics/registry/metrics.yaml`](../metrics/registry/metrics.yaml) defines each instrument that the ate system components send, every `ate.*` attribute any signal uses, and the permitted values of each. The attributes that Substrate takes from the OpenTelemetry semantic conventions, such as `error.type`, `file.name`, `rpc.*` and `k8s.pod.name`, are not defined here: the registry imports them, and the `note` on each `ref` gives what they hold in Substrate. [`events.yaml`](../metrics/registry/events.yaml) beside it defines the [log events](#the-same-records-over-otlp). Use them as the only source of this data.
 
 A few attributes are defined there but barred from metric labels — actor identity above all. The `note` on each says so, and the cardinality rules below are where the bar lives.
 
@@ -464,14 +464,14 @@ Four files, and not one:
 
 | File | Content | Who reads it |
 |---|---|---|
-| `docs/metrics/registry/manifest.yaml` | The name and the schema URL of the registry. | Weaver |
+| `docs/metrics/registry/manifest.yaml` | The name and the schema URL of the registry, and the version of the semantic conventions that it imports. | Weaver |
 | `docs/metrics/registry/metrics.yaml` | The `groups`: each metric, each attribute. | Weaver |
 | `docs/metrics/registry/events.yaml` | The [actor events](#the-same-records-over-otlp). | Weaver, `TestEventsMatchTheRegistry` |
 | `docs/metrics/substrate.yaml` | The rules of Substrate that Weaver cannot hold. | A person, an agent |
 
 Weaver permits only `groups` and `imports` at the top level of a registry file, and it refuses a file that has any other top-level key. Thus `substrate.yaml` is beside the registry directory and not in it. It records:
 
-* **`upstream_semconv_version`** records the version of the upstream semantic conventions that define `error.type`, `file.name`, `log.iostream`, `rpc.*`, and `server.port`.
+* **`upstream_semconv_version`** records the version of the OpenTelemetry semantic conventions that the registry imports `error.type`, `file.name`, `k8s.node.name`, `k8s.pod.name`, `log.iostream`, `process.exit.code`, `rpc.*` and `server.port` from. The `dependencies` entry of `manifest.yaml` names the same version, and `hack/verify/metrics.sh` fails when the two differ. Substrate does not define these attributes again. Thus a registry that depends on Substrate and on the semantic conventions finds each of them in one place only.
 * **`bridged_metric_families`** — the metrics that atecontroller exports but Substrate does not define, as prefixes. `controller_runtime_version` records the version of controller-runtime that the list comes from.
 * **`cardinality_rules`** — the rules that keep the number of series small. No rule is enforced at this time. Each rule says what could enforce it.
 * **`lint_exceptions`** — the known debt.

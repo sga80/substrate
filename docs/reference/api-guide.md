@@ -273,7 +273,7 @@ To deliver identity information, including credentials, to a running actor, you 
 Available information sources:
 
 #### actorMetadata
-The actorMetadata data source projects the actor's identity fields to files, one per item, analogous to the [Kubernetes downwardAPI volume](https://kubernetes.io/docs/concepts/storage/volumes/#downwardapi). Each item selects a `field` — `ACTOR_METADATA_FIELD_NAME` (unique within an atespace), `ACTOR_METADATA_FIELD_ATESPACE` (together with the name, the actor's full identity), or `ACTOR_METADATA_FIELD_UID` (server-generated, distinguishes incarnations of the same name) — and the `path` the value is written to, raw with no trailing newline. `path` is a clean relative path from the root of the volume (no leading `/`, no `.` or `..` segments, at most 16 segments) and must not repeat another path projected into the same volume.
+The actorMetadata data source projects fields of the actor's metadata to files, one per item, analogous to the [Kubernetes downwardAPI volume](https://kubernetes.io/docs/concepts/storage/volumes/#downwardapi). Each item selects a `field` — `ACTOR_METADATA_FIELD_NAME` (unique within an atespace), `ACTOR_METADATA_FIELD_ATESPACE` (together with the name, the actor's full identity), `ACTOR_METADATA_FIELD_UID` (server-generated, distinguishes incarnations of the same name), or `ACTOR_METADATA_FIELD_ACTIVATION_UID` (**Preview**, `ActorActivationUIDMetadata` gate; server-generated for each run or restore, and matches the actor's `status.worker_assignment.actor_activation_uid` once the actor is running) — and the `path` the value is written to, raw with no trailing newline. `path` is a clean relative path from the root of the volume (no leading `/`, no `.` or `..` segments, at most 16 segments) and must not repeat another path projected into the same volume.
 
 ```yaml
 volumes:
@@ -296,7 +296,7 @@ containers:
     mountPath: /run/ate   # the actor reads e.g. /run/ate/actor-name
 ```
 
-The values are delivered as files on a read-only per-actor bind mount, not environment variables, precisely so they carry the correct values after a resume from a shared snapshot — an env var (or a file baked into the image) would be frozen at the snapshot-source actor's values, since it lives in the checkpointed process memory, and would therefore be identical for every actor restored from that snapshot. The metadata fields themselves are fixed for the actor's lifetime, so workloads may cache them; future data sources that rotate (identity tokens and certificates) must be re-read at time of use.
+The values are delivered as files on a read-only per-actor bind mount, not environment variables, precisely so they carry the correct values after a resume from a shared snapshot — an env var (or a file baked into the image) would be frozen at the snapshot-source actor's values, since it lives in the checkpointed process memory, and would therefore be identical for every actor restored from that snapshot. The name, atespace, and UID are fixed for the actor's lifetime, so workloads may cache them. The activation UID changes on every run and restore, so workloads must re-read it at time of use, as they must the files of data sources that rotate, such as [trustBundle](#trustbundle).
 
 #### trustBundle
 The trustBundle data source projects the union of the trust anchors of one or more named trust bundles (at most 8) to a single PEM file — inspired by the [Kubernetes clusterTrustBundle projected volume source](https://kubernetes.io/docs/concepts/storage/projected-volumes/#clustertrustbundle), but source-neutral: the name selects a bundle substrate knows how to fetch, and where it is fetched from is a deployment concern, not part of the API.
@@ -551,13 +551,12 @@ a `Snapshot` with the following fields:
     the snapshot's rootfs and volume data while booting the guest fresh under the
     `defaultRuntime` of that class on the new worker.
   - A local checkpoint first tries compatible workers on its attached node.
-    If that fails, `ResumeActor` checks capacity without the node and runtime
-    restrictions. When that capacity exists, it detaches the checkpoint and
-    retries placement. Detach uploads it if needed, deletes the local files,
-    and releases the binding. The retry prefers compatible workers before
-    using the durable fallback above. A detach error leaves the actor attached,
-    unless its node was deleted. See [`ResumeActor`](#resumeactor) for that
-    case.
+    If none has room, `ResumeActor` searches all nodes, preferring compatible
+    workers before using the durable fallback above. When it finds one, it
+    detaches the checkpoint before assigning that worker: detach uploads the
+    checkpoint if needed, deletes the local files, and releases the binding.
+    A detach error leaves the actor attached, unless its node was deleted. See
+    [`ResumeActor`](#resumeactor) for that case.
 
   A snapshot without `sandboxRuntime` or with `SNAPSHOT_FIDELITY_ROOTFS` or
   `SNAPSHOT_FIDELITY_VOLUMES` imposes no runtime-version placement constraint.
@@ -609,7 +608,7 @@ Each entry of `versions` (`SandboxVersionConfig`):
 | `state` | `string` | Optional. `Enabled` (default) or `Disabled`. The version named by `defaultVersion` cannot be `Disabled`. |
 | `assets` | `map[arch]map[name]AssetFile` | Content-addressed files atelet fetches, keyed by architecture (`amd64`, `arm64`) then asset name. gVisor expects a `gvisor` asset (the release's `gvisor.tar.zstd`), which atelet auto-extracts. A microVM backend expects several. Each `AssetFile` is a `{ url, sha256 }` pair; `url` is at most 2048 bytes. A `ValidatingAdmissionPolicy` enforces each class's required assets on every version. atelet holds no storage credentials: it fetches every URL through the node's object-store plugin (`AssetProvider`), with the plugin's credentials. Which schemes work depends on the plugin; the in-tree one serves only its storage backend's scheme, `gs://` on GCS and `s3://` on S3, as `<bucket>/<object>`, and rejects other schemes without reading them. A `gs://` URL the plugin cannot serve (it has no such object, rejects the URL, does not implement `AssetProvider`, is unreachable, or fails with an error it does not recognize, such as GCS refusing its credentials for a public bucket) is then read anonymously, which serves public buckets such as `gs://gvisor`; any other refusal by the plugin is final. The plugin returns an object only if its content matches `sha256`, and refuses any URL under a snapshot location (a snapshot location followed by `/atespaces/`), so assets must not be stored there. On GKE, substrate-gke's setup-gcp lets the plugin read only the asset bucket, `<BUCKET_NAME>-assets`, so keep assets there. atelet verifies the sha256 again before using an asset. Its logs and errors show an asset URL as `scheme://host/path`. |
 
-A cluster-wide gVisor `SandboxConfig` (`gvisor-default`, annotated as the class default) is installed with the platform, so gVisor `WorkerPool`s use it automatically without any extra setup.
+A cluster-wide gVisor `SandboxConfig` (`gvisor-default`, annotated as the class default) is installed with the platform, so gVisor `WorkerPool`s use it automatically without any extra setup. Custom `gvisor` `SandboxConfig`s require gVisor release `20261026.0` or newer (for `runsc cpu-features --bitmask` and `-no-root-container` restore).
 
 ### Class default
 
@@ -646,21 +645,10 @@ metadata:
     sandboxconfig.ate.dev/is-class-default: "true"
 spec:
   sandboxClass: gvisor
-  defaultVersion: v8
+  defaultVersion: v9
   versions:
-  - name: v6
-    state: Enabled
-    assets:
-      amd64:
-        gvisor:
-          url: "gs://gvisor/releases/release/20261026.0/x86_64/gvisor.tar.zstd"
-          sha256: "708afc62f2ee82d19930c703e85f9dab4f27a78c0aec40c0f55eb1040107f1a7"
-      arm64:
-        gvisor:
-          url: "gs://gvisor/releases/release/20261026.0/aarch64/gvisor.tar.zstd"
-          sha256: "6257e49955f13e6caceb2c4181c5dc5406c460e805940c944e67ad65553f5b02"
   - name: v7
-    state: Enabled
+    state: Disabled
     assets:
       amd64:
         gvisor:
@@ -670,17 +658,17 @@ spec:
         gvisor:
           url: "gs://gvisor/releases/release/20261102.0/aarch64/gvisor.tar.zstd"
           sha256: "f702ae92ad7a0c4134be34ca23f52966dbb696db0c0f5b8ec439210ab2cd7c6a"
-  - name: v8
+  - name: v9
     state: Enabled
     assets:
       amd64:
         gvisor:
-          url: "gs://gvisor/releases/nightly/2026-12-02/x86_64/gvisor.tar.zstd"
-          sha256: "e4bb791370872192ea91211a5d9f0e7b3cb6d55248c1168ce82dd76ffef73e64"
+          url: "gs://gvisor/releases/release/20261207.3/x86_64/gvisor.tar.zstd"
+          sha256: "726ecf696617ed84779827efee8ba56c232c96b3954ed8e8dbbfca572c309b14"
       arm64:
         gvisor:
-          url: "gs://gvisor/releases/nightly/2026-12-02/aarch64/gvisor.tar.zstd"
-          sha256: "54c4357298d1f12122b6cc18078ecf7b5cc1ac2ee1ef7032f170cb6e7c5ef75d"
+          url: "gs://gvisor/releases/release/20261207.3/aarch64/gvisor.tar.zstd"
+          sha256: "b5eb766639dff6594dc1f86d995891f677c6dff0cf7bb09a4879dd6c03260d63"
 ```
 
 ### MicroVM SandboxConfig
@@ -688,6 +676,13 @@ spec:
 A `microvm` `SandboxConfig` supplies the [Kata Containers](https://katacontainers.io/) + [Cloud Hypervisor](https://www.cloudhypervisor.org/) toolchain instead of `runsc`. Each architecture of each version must define the full asset set — `cloud-hypervisor`, `virtiofsd`, `kata-kernel`, and `kata-image` — which a `ValidatingAdmissionPolicy` enforces at apply time. Worker pods for a microVM pool require `/dev/kvm` and nested-virtualization-capable nodes. The controller requests those devices on the pod automatically, and atelet advertises them only where they exist, so placement follows the hardware rather than a node label. Clusters that reserve nested-virt nodes with an `ate.dev/sandboxClass=microvm` taint are still tolerated: advertising a device attracts these pods to capable nodes but repels nothing else from them. The same convention applies to every class: worker pods of a pool tolerate `ate.dev/sandboxClass=<its class>:NoSchedule`, so a cluster can reserve a node pool per sandbox class with that taint, and the atelet DaemonSet tolerates the key for any value. On GKE, a pool can also select a ComputeClass with `template.nodeSelector` (`cloud.google.com/compute-class: <class>`): GKE taints the nodes it creates for the class `cloud.google.com/compute-class=<class>:NoSchedule` and adds the matching toleration to the worker pods, and the atelet DaemonSet tolerates that key as well.
 
 `go run ./cmd/ate-setup deploy ate-system` (and `deploy sandboxconfig`) assembles and stages these assets automatically; see [`docs/dev/microvm-local.md`](../dev/microvm-local.md) for local bring-up and a worked counter demo (`demos/counter/counter-microvm.yaml.tmpl`) that suspends and resumes an in-RAM counter across worker pods.
+
+Custom `microvm` `SandboxConfig` assets must meet the runtime's minimum requirements:
+
+- `cloud-hypervisor`: `v53.0` or later (`ateworker-microvm` rejects older VMMs at cold boot). Use `v53.1` or later to avoid GHSA-3r3x-6hgg-2m38.
+- `virtiofsd`: `v1.14.0` or later (bundled in Kata `4.1.0+`). Earlier versions hang Cloud Hypervisor's vhost-user `REPLY_ACK` snapshot-restore handshake.
+- `kata-image`: an ext4 rootfs image containing `/usr/bin/kata-agent` (booted as PID 1 with `init=/usr/bin/kata-agent`), sized to a multiple of 2 MiB, with partition 1 aligned to the guest page size and an ext4 block size equal to the guest page size for `virtio-pmem` DAX mounts.
+- `kata-kernel`: a Kata guest kernel matching the guest page size (4 KiB for `vmlinux.container`) with `virtio-pmem`, DAX, `ext4`, `virtio-fs`, and hybrid `vsock` support.
 
 ---
 
@@ -786,7 +781,7 @@ Replaces the mutable fields of an existing actor with the ones in the request (`
     *   `actor`: `Actor` — the complete replacement actor. `metadata.atespace` and `metadata.name` identify the resource; `metadata.uid` and `metadata.version` are **required** preconditions. `metadata` and `status` are server-owned and whatever the request carries in them is ignored. `source_tag` is immutable.
     *   `actor_template` may change only while the actor is `SUSPENDED`. The new template must declare the same volumes and volume mounts. Once the actor owns an external snapshot, the new template must also store snapshots under the same location: its `snapshotConfig.storageLocation` with the `PerTemplateSnapshotLocation` preview gate, otherwise ate-api-server's `--snapshot-location` (see [Snapshot Storage Layout](#snapshot-storage-layout)).
     *   `worker_selector` may be updated or cleared (`nil`) in any state, but not while another operation is changing the actor. The updated selector takes effect on the next `ResumeActor`.
-    *   A suspended actor with a local snapshot is initially pinned to its node (see `locality` in [Snapshot Storage Layout](#snapshot-storage-layout)). `ResumeActor` first looks for a worker there matching the template and actor selectors. If none is available but a worker satisfies the remaining constraints without node or runtime restrictions, resume detaches the checkpoint and retries placement. If no eligible worker has room, it returns `RESOURCE_EXHAUSTED`. If at least one worker on any node is eligible and the actor is larger than each of them, it returns `FAILED_PRECONDITION`.
+    *   A suspended actor with a local snapshot is initially pinned to its node (see `locality` in [Snapshot Storage Layout](#snapshot-storage-layout)). `ResumeActor` first looks for a worker there that matches the template and actor selectors and can restore the snapshot's memory state. If none has room, it looks for a worker on any node, including one there that cannot restore the memory state, and detaches the checkpoint before it assigns that worker. If no eligible worker has room, it returns `RESOURCE_EXHAUSTED`. If at least one worker on any node is eligible and the actor is larger than each of them, it returns `FAILED_PRECONDITION`.
 *   **Response:** the updated `Actor`.
 *   **Errors:** `INVALID_ARGUMENT` if `uid` or `version` is unset, or if the request changes an immutable field (including by leaving one unset). `FAILED_PRECONDITION` if the actor is marked for deletion or if a change to `actor_template` breaks one of the rules above. `ABORTED` if either guard no longer matches the stored resource, or while another operation is changing the actor (retry the same request).
 
@@ -866,7 +861,7 @@ Query the physical resource pool.
 
 ate-api-server mints credentials that identify an actor to services outside Substrate. They name the logical actor, so they stay the same as the actor moves between workers. This is distinct from the `actorMetadata` data source described under [SystemInfo Volumes](#systeminfo-volumes), which only tells an actor its own identity fields (name, atespace, uid).
 
-Both RPCs are on `substrate.ateapi.v1.Control`. Only the egress gateway may call them; see [authorization.md](../guides/authorization.md). It calls `MintActorJwt` to inject an actor JWT and `MintActorCertificate` when the selected HTTPS rule requests a Substrate-issued client certificate.
+Both RPCs are on `substrate.ateapi.v1.Control`. Only the egress gateway may call them; see [authorization.md](../guides/authorization.md). It calls `MintActorJwt` when an egress policy injects an actor JWT or exchanges one for an access token, and `MintActorCertificate` when the selected HTTPS rule requests a Substrate-issued client certificate.
 
 ### `MintActorJwt`
 
@@ -889,10 +884,10 @@ Relying parties find the signing keys through OpenID Connect Discovery at `<iss>
 
 ### `MintActorCertificate`
 
-*   **Request:** `actor`; `certificate_signing_request`, a DER-encoded CSR; and optional `options.uid`, which returns `ABORTED` if supplied and different from the actor's current UID. The signer checks the CSR's signature and uses only its public key.
+*   **Request:** `actor`; `actor_uid`, which returns `ABORTED` if it differs from the actor's current UID; and `certificate_signing_request`, a DER-encoded CSR. The signer checks the CSR's signature and uses only its public key.
 *   **Response:** `actor_certificates`, DER certificates with the leaf first, followed by any intermediates.
 
-The authorized egress gateway must connect with a verified client certificate; a bearer token is not enough. The leaf expires one hour after issuance, allows client authentication only, and carries the SPIFFE URI `spiffe://substrate-actor.local/actor/<atespace>/<name>`. It does not carry the `ActorIdentity` X.509 extension. After verifying the chain, authorize the expected actor URI SAN. The same CA also signs worker-for-actor certificates.
+The authorized egress gateway must connect with a verified client certificate; a bearer token is not enough. The leaf expires one hour after issuance, allows client authentication only, and carries the SPIFFE URI `spiffe://substrate-actor.local/actor/<atespace>/<name>`. It does not carry the `WorkerForActorIdentity` X.509 extension. After verifying the chain, authorize the expected actor URI SAN. The same CA also signs worker-for-actor certificates.
 
 ---
 

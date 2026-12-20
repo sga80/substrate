@@ -29,13 +29,16 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/klauspost/compress/zstd"
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 
 	atev1 "go.ate.dev/substrate/api/infra/k8s/ate/v1"
@@ -133,7 +136,7 @@ func TestVerifyMicroVMAssetDigests(t *testing.T) {
 
 func TestMicroVMAssetsNeedAssemble(t *testing.T) {
 	stamp := microvmAssetStamp("amd64", defaultKataVersion, defaultCloudHypervisorVersion)
-	const wantStamp = "arch=amd64\nkata=4.3.1\ncloud-hypervisor=v53.0\n"
+	const wantStamp = "arch=amd64\nkata=4.4.0\ncloud-hypervisor=v53.1\n"
 	if stamp != wantStamp {
 		t.Fatalf("microvmAssetStamp() =\n%q\nwant\n%q", stamp, wantStamp)
 	}
@@ -252,11 +255,12 @@ func buildKataTarZst(t *testing.T, entries []tarTestEntry) []byte {
 	return buf.Bytes()
 }
 
-func validKataArchive(t *testing.T, virtiofsdScript string) []byte {
+func validKataSubstrateArchive(t *testing.T) []byte {
 	t.Helper()
-	// Match the ./-prefixed paths and directory entries in the real kata-static
-	// release archive, and place the vmlinux.container symlink BEFORE its target
-	// file to verify extraction does not depend on entry order.
+	// Match the ./-prefixed paths and directory entries in the real
+	// kata-static-substrate release archive, and place the vmlinux.container
+	// symlink BEFORE its target file to verify extraction does not depend on
+	// entry order.
 	return buildKataTarZst(t, []tarTestEntry{
 		{
 			name:     "./opt/kata/share/kata-containers/",
@@ -266,22 +270,28 @@ func validKataArchive(t *testing.T, virtiofsdScript string) []byte {
 		{
 			name:     "./opt/kata/share/kata-containers/vmlinux.container",
 			typeflag: tar.TypeSymlink,
-			linkname: "vmlinux-6.12.47-173",
+			linkname: "vmlinux-6.18.62-211",
 		},
 		{
-			name:     "./opt/kata/share/kata-containers/vmlinux-6.12.47-173",
+			name:     "./opt/kata/share/kata-containers/vmlinux-6.18.62-211",
 			typeflag: tar.TypeReg,
 			body:     "fake-kernel-bytes",
 		},
 		{
-			name:     "./opt/kata/share/kata-containers/kata-containers-ubuntu.img",
+			name:     "./opt/kata/share/kata-containers/kata-containers-substrate.img",
 			typeflag: tar.TypeReg,
 			body:     "fake-rootfs-bytes",
 		},
+	})
+}
+
+func validKataStaticArchive(t *testing.T, virtiofsdScript string) []byte {
+	t.Helper()
+	return buildKataTarZst(t, []tarTestEntry{
 		{
-			name:     "./opt/kata/share/kata-containers/kata-containers.img",
-			typeflag: tar.TypeSymlink,
-			linkname: "kata-containers-ubuntu.img",
+			name:     "./opt/kata/bin/qemu-system-x86_64",
+			typeflag: tar.TypeReg,
+			body:     "ignored-qemu-binary",
 		},
 		{
 			name:     "./opt/kata/libexec/virtiofsd",
@@ -290,20 +300,22 @@ func validKataArchive(t *testing.T, virtiofsdScript string) []byte {
 			mode:     0o755,
 		},
 		{
-			name:     "./opt/kata/bin/qemu-system-x86_64",
+			name:     "./opt/kata/share/kata-containers/kata-containers.img",
 			typeflag: tar.TypeReg,
-			body:     "ignored-qemu-binary",
+			body:     "ignored-erofs-image",
 		},
 	})
 }
 
-func serveFakeReleases(t *testing.T, archive []byte, chBody string, failCH bool) string {
+func serveFakeReleases(t *testing.T, substrateArchive, staticArchive []byte, chBody string, failCH bool) string {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/kata-containers/kata-containers/releases/download/4.3.1/kata-static-4.3.1-amd64.tar.zst":
-			_, _ = w.Write(archive)
-		case "/cloud-hypervisor/cloud-hypervisor/releases/download/v53.0/cloud-hypervisor-static":
+		case "/kata-containers/kata-containers/releases/download/4.4.0/kata-static-substrate-4.4.0-amd64.tar.zst":
+			_, _ = w.Write(substrateArchive)
+		case "/kata-containers/kata-containers/releases/download/4.4.0/kata-static-4.4.0-amd64.tar.zst":
+			_, _ = w.Write(staticArchive)
+		case "/cloud-hypervisor/cloud-hypervisor/releases/download/v53.1/cloud-hypervisor-static":
 			if failCH {
 				w.Header().Set("Content-Length", "100")
 				_, _ = w.Write([]byte("partial"))
@@ -333,10 +345,10 @@ func TestAssembleMicroVMAssets(t *testing.T) {
 		"rootfs.img":       sha256HexString("fake-rootfs-bytes"),
 	}
 
-	baseURL := serveFakeReleases(t, validKataArchive(t, virtiofsdBody), chBody, false)
+	baseURL := serveFakeReleases(t, validKataSubstrateArchive(t), validKataStaticArchive(t, virtiofsdBody), chBody, false)
 
 	outDir := t.TempDir()
-	if err := assembleMicroVMAssets(t.Context(), baseURL, outDir, "amd64", "4.3.1", "v53.0", digests); err != nil {
+	if err := assembleMicroVMAssets(t.Context(), baseURL, outDir, "amd64", "4.4.0", "v53.1", digests); err != nil {
 		t.Fatalf("assembleMicroVMAssets() = %v", err)
 	}
 
@@ -369,7 +381,7 @@ func TestAssembleMicroVMAssets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reading %s: %v", assetStampFile, err)
 	}
-	if want := microvmAssetStamp("amd64", "4.3.1", "v53.0"); string(stamp) != want {
+	if want := microvmAssetStamp("amd64", "4.4.0", "v53.1"); string(stamp) != want {
 		t.Errorf("stamp = %q, want %q", stamp, want)
 	}
 }
@@ -377,7 +389,7 @@ func TestAssembleMicroVMAssets(t *testing.T) {
 func TestAssembleMicroVMAssetsClearsStampOnFailure(t *testing.T) {
 	silenceStepLog(t)
 
-	baseURL := serveFakeReleases(t, validKataArchive(t, "fake-virtiofsd-binary"), "", true)
+	baseURL := serveFakeReleases(t, validKataSubstrateArchive(t), validKataStaticArchive(t, "fake-virtiofsd-binary"), "", true)
 
 	outDir := t.TempDir()
 	stampPath := filepath.Join(outDir, assetStampFile)
@@ -385,7 +397,7 @@ func TestAssembleMicroVMAssetsClearsStampOnFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := assembleMicroVMAssets(t.Context(), baseURL, outDir, "amd64", "4.3.1", "v53.0", testAssetDigests()); err == nil {
+	if err := assembleMicroVMAssets(t.Context(), baseURL, outDir, "amd64", "4.4.0", "v53.1", testAssetDigests()); err == nil {
 		t.Fatal("assembleMicroVMAssets() succeeded when cloud-hypervisor download aborted mid-stream")
 	}
 	if _, err := os.Stat(stampPath); !errors.Is(err, os.ErrNotExist) {
@@ -399,15 +411,67 @@ func TestAssembleMicroVMAssetsClearsStampOnFailure(t *testing.T) {
 func TestAssembleMicroVMAssetsRejectsDigestMismatchBeforeStamping(t *testing.T) {
 	silenceStepLog(t)
 
-	baseURL := serveFakeReleases(t, validKataArchive(t, "bad-virtiofsd-bytes"), "ch", false)
+	baseURL := serveFakeReleases(t, validKataSubstrateArchive(t), validKataStaticArchive(t, "bad-virtiofsd-bytes"), "ch", false)
 
 	outDir := t.TempDir()
-	err := assembleMicroVMAssets(t.Context(), baseURL, outDir, "amd64", "4.3.1", "v53.0", testAssetDigests())
+	err := assembleMicroVMAssets(t.Context(), baseURL, outDir, "amd64", "4.4.0", "v53.1", testAssetDigests())
 	if err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
 		t.Fatalf("assembleMicroVMAssets() = %v, want sha256 mismatch error", err)
 	}
 	if _, statErr := os.Stat(filepath.Join(outDir, assetStampFile)); !errors.Is(statErr, os.ErrNotExist) {
 		t.Errorf("stamp written despite digest mismatch: %v", statErr)
+	}
+}
+
+type failOnRead struct{ called atomic.Bool }
+
+func (r *failOnRead) Read([]byte) (int, error) {
+	r.called.Store(true)
+	return 0, errors.New("read past virtiofsd block")
+}
+
+func TestExtractKataVirtiofsdStopsAfterTarget(t *testing.T) {
+	var buf bytes.Buffer
+	zw, err := zstd.NewWriter(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tw := tar.NewWriter(zw)
+	const body = "vfsd-bin"
+	if err := tw.WriteHeader(&tar.Header{
+		Name:     "./opt/kata/libexec/virtiofsd",
+		Typeflag: tar.TypeReg,
+		Size:     int64(len(body)),
+		Mode:     0o644,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write([]byte(body)); err != nil {
+		t.Fatal(err)
+	}
+	// Flush without closing zw so the zstd frame stays open; async read-ahead
+	// or reading past virtiofsd will pull from tail.
+	if err := tw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	tail := &failOnRead{}
+	dst := filepath.Join(t.TempDir(), "virtiofsd")
+	if err := extractKataVirtiofsd(t.Context(), io.MultiReader(&buf, tail), dst); err != nil {
+		t.Fatalf("extractKataVirtiofsd() = %v", err)
+	}
+	if tail.called.Load() {
+		t.Fatal("extractKataVirtiofsd() read past the flushed virtiofsd block")
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatalf("reading extracted virtiofsd: %v", err)
+	}
+	if string(got) != body {
+		t.Errorf("virtiofsd content = %q, want %q", got, body)
 	}
 }
 
@@ -650,84 +714,155 @@ func TestStageMicroVMAssetsToRustfs(t *testing.T) {
 		}
 	}
 
-	replicas := int32(1)
-	cs := fake.NewClientset(
-		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "kind-worker"}},
-		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "kind-worker2"}},
-		&appsv1.Deployment{
-			ObjectMeta: metav1.ObjectMeta{Name: "rustfs", Namespace: "ate-system", Generation: 1},
-			Spec:       appsv1.DeploymentSpec{Replicas: &replicas},
-			Status: appsv1.DeploymentStatus{
-				ObservedGeneration: 1,
-				Replicas:           1,
-				UpdatedReplicas:    1,
-				ReadyReplicas:      1,
-				AvailableReplicas:  1,
-			},
-		},
-		&batchv1.Job{
-			ObjectMeta: metav1.ObjectMeta{Name: "rustfs-bucket-init", Namespace: "ate-system"},
+	completeJob := func(name string, labels map[string]string) *batchv1.Job {
+		return &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ate-system", Labels: labels},
 			Status: batchv1.JobStatus{
 				Conditions: []batchv1.JobCondition{{
 					Type:   batchv1.JobComplete,
 					Status: corev1.ConditionTrue,
 				}},
 			},
-		},
-		&corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "rustfs-old-failed",
-				Namespace: "ate-system",
-				Labels:    map[string]string{"app": "rustfs"},
-			},
-			Spec:   corev1.PodSpec{NodeName: "kind-worker"},
-			Status: corev1.PodStatus{Phase: corev1.PodFailed},
-		},
-		&corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "rustfs-abc",
-				Namespace: "ate-system",
-				Labels:    map[string]string{"app": "rustfs"},
-			},
-			Spec: corev1.PodSpec{NodeName: "kind-worker2"},
-		},
-		&corev1.Service{
-			ObjectMeta: metav1.ObjectMeta{Name: "rustfs", Namespace: "ate-system"},
-			Spec:       corev1.ServiceSpec{ClusterIP: "fd00:10:96::1234"},
-		},
-	)
-
-	env := &Env{
-		Cfg:  &config.Config{Root: root, Kind: true},
-		Kube: kube.NewFromClients(nil, cs, nil, cs.Discovery()),
-	}
-	if err := env.stageMicroVMAssetsToRustfs(t.Context(), defaultKindMicroVMBucket, digests); err != nil {
-		t.Fatalf("stageMicroVMAssetsToRustfs() = %v", err)
+		}
 	}
 
-	gotBytes, err := os.ReadFile(callsFile)
-	if err != nil {
-		t.Fatal(err)
+	tests := []struct {
+		name            string
+		jobs            []*batchv1.Job
+		wantErrContains []string
+		wantNotFound    bool
+	}{
+		{
+			name: "labeled job",
+			jobs: []*batchv1.Job{completeJob("rustfs-bucket-init-1a2b3c4d", map[string]string{"app": "rustfs-bucket-init"})},
+		},
+		{
+			name: "unlabeled pre-1.2 job",
+			jobs: []*batchv1.Job{completeJob("rustfs-bucket-init", nil)},
+		},
+		{
+			name: "failed labeled job does not fall back",
+			jobs: []*batchv1.Job{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "rustfs-bucket-init-1a2b3c4d",
+						Namespace: "ate-system",
+						Labels:    map[string]string{"app": "rustfs-bucket-init"},
+					},
+					Status: batchv1.JobStatus{
+						Conditions: []batchv1.JobCondition{{
+							Type:    batchv1.JobFailed,
+							Status:  corev1.ConditionTrue,
+							Message: "BackoffLimitExceeded",
+						}},
+					},
+				},
+				completeJob("rustfs-bucket-init", nil),
+			},
+			wantErrContains: []string{"BackoffLimitExceeded"},
+		},
+		{
+			name:            "missing job preserves selector in NotFound error",
+			wantErrContains: []string{"app=rustfs-bucket-init", "rustfs-bucket-init"},
+			wantNotFound:    true,
+		},
 	}
-	got := string(gotBytes)
-	if !strings.Contains(got, "--network container:kind-worker2") {
-		t.Errorf("expected rustfs pod's node (kind-worker2) in docker args, got:\n%s", got)
-	}
-	if !strings.Contains(got, "AWS_ENDPOINT_URL=http://[fd00:10:96::1234]:9000") {
-		t.Errorf("expected bracketed IPv6 endpoint URL in docker args, got:\n%s", got)
-	}
-	for _, f := range microvmAssets {
-		key := microvmAssetsPrefix + "/" + runtime.GOARCH + "/" + digests[runtime.GOARCH][f]
-		want := "s3 cp - s3://" + defaultKindMicroVMBucket + "/" + key
-		if key == existingKey {
-			if strings.Contains(got, want) {
-				t.Errorf("expected existing object %q to be skipped, but found %q in:\n%s", key, want, got)
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			if err := os.WriteFile(callsFile, nil, 0o644); err != nil {
+				t.Fatal(err)
 			}
-			continue
-		}
-		if !strings.Contains(got, want) {
-			t.Errorf("missing expected rustfs upload %q in:\n%s", want, got)
-		}
+			replicas := int32(1)
+			objects := []k8sruntime.Object{
+				&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "kind-worker"}},
+				&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "kind-worker2"}},
+				&appsv1.Deployment{
+					ObjectMeta: metav1.ObjectMeta{Name: "rustfs", Namespace: "ate-system", Generation: 1},
+					Spec:       appsv1.DeploymentSpec{Replicas: &replicas},
+					Status: appsv1.DeploymentStatus{
+						ObservedGeneration: 1,
+						Replicas:           1,
+						UpdatedReplicas:    1,
+						ReadyReplicas:      1,
+						AvailableReplicas:  1,
+					},
+				},
+				&corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "rustfs-old-failed",
+						Namespace: "ate-system",
+						Labels:    map[string]string{"app": "rustfs"},
+					},
+					Spec:   corev1.PodSpec{NodeName: "kind-worker"},
+					Status: corev1.PodStatus{Phase: corev1.PodFailed},
+				},
+				&corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "rustfs-abc",
+						Namespace: "ate-system",
+						Labels:    map[string]string{"app": "rustfs"},
+					},
+					Spec: corev1.PodSpec{NodeName: "kind-worker2"},
+				},
+				&corev1.Service{
+					ObjectMeta: metav1.ObjectMeta{Name: "rustfs", Namespace: "ate-system"},
+					Spec:       corev1.ServiceSpec{ClusterIP: "fd00:10:96::1234"},
+				},
+			}
+			for _, job := range testCase.jobs {
+				objects = append(objects, job)
+			}
+			cs := fake.NewClientset(objects...)
+
+			env := &Env{
+				Cfg:  &config.Config{Root: root, Kind: true},
+				Kube: kube.NewFromClients(nil, cs, nil, cs.Discovery()),
+			}
+			err := env.stageMicroVMAssetsToRustfs(t.Context(), defaultKindMicroVMBucket, digests)
+			if len(testCase.wantErrContains) > 0 {
+				if err == nil {
+					t.Fatalf("stageMicroVMAssetsToRustfs() = nil, want error containing %v", testCase.wantErrContains)
+				}
+				if got := apierrors.IsNotFound(err); got != testCase.wantNotFound {
+					t.Errorf("apierrors.IsNotFound(%v) = %v, want %v", err, got, testCase.wantNotFound)
+				}
+				for _, want := range testCase.wantErrContains {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("stageMicroVMAssetsToRustfs() error = %q, want substring %q", err.Error(), want)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("stageMicroVMAssetsToRustfs() = %v", err)
+			}
+
+			gotBytes, err := os.ReadFile(callsFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := string(gotBytes)
+			if !strings.Contains(got, "--network container:kind-worker2") {
+				t.Errorf("expected rustfs pod's node (kind-worker2) in docker args, got:\n%s", got)
+			}
+			if !strings.Contains(got, "AWS_ENDPOINT_URL=http://[fd00:10:96::1234]:9000") {
+				t.Errorf("expected bracketed IPv6 endpoint URL in docker args, got:\n%s", got)
+			}
+			for _, f := range microvmAssets {
+				key := microvmAssetsPrefix + "/" + runtime.GOARCH + "/" + digests[runtime.GOARCH][f]
+				want := "s3 cp - s3://" + defaultKindMicroVMBucket + "/" + key
+				if key == existingKey {
+					if strings.Contains(got, want) {
+						t.Errorf("expected existing object %q to be skipped, but found %q in:\n%s", key, want, got)
+					}
+					continue
+				}
+				if !strings.Contains(got, want) {
+					t.Errorf("missing expected rustfs upload %q in:\n%s", want, got)
+				}
+			}
+		})
 	}
 }
 

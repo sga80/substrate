@@ -30,7 +30,6 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/testing/protocmp"
 
@@ -822,7 +821,7 @@ func TestDeleteActor_TerminateFails(t *testing.T) {
 // has no ExternalVolumes.
 func TestDeleteActor_TerminateFailsWithVolume(t *testing.T) {
 	t.Parallel()
-	h := harness.New(t, harness.WithPreviewClient())
+	h := harness.New(t, harness.WithPreviewClient(), harness.WithPreviewServer(preview.GateExternalVolumes))
 	as := h.CreateAtespace("team-a")
 	pool := h.CreateWorkerPool("pool1", nil)
 	node := h.Node("a")
@@ -867,7 +866,7 @@ func TestDeleteActor_TerminateFailsWithVolume(t *testing.T) {
 // fails with NOT_FOUND, and the volume plugin holds no volumes.
 func TestDeleteActor_AfterVolumeDetachFails(t *testing.T) {
 	t.Parallel()
-	h := harness.New(t, harness.WithPreviewClient())
+	h := harness.New(t, harness.WithPreviewClient(), harness.WithPreviewServer(preview.GateExternalVolumes))
 	as := h.CreateAtespace("team-a")
 	pool := h.CreateWorkerPool("pool1", nil)
 	h.AddWorker(pool, h.Node("a"))
@@ -901,7 +900,7 @@ func TestDeleteActor_AfterVolumeDetachFails(t *testing.T) {
 // unavailable, so callers retry it.
 func TestDeleteActor_VolumeDeleteFails(t *testing.T) {
 	t.Parallel()
-	h := harness.New(t, harness.WithPreviewClient())
+	h := harness.New(t, harness.WithPreviewClient(), harness.WithPreviewServer(preview.GateExternalVolumes))
 	as := h.CreateAtespace("team-a")
 	pool := h.CreateWorkerPool("pool1", nil)
 	h.AddWorker(pool, h.Node("a"))
@@ -942,7 +941,7 @@ func TestDeleteActor_VolumeDeleteFails(t *testing.T) {
 // actor was assigned to and deleted, so the volume plugin holds no volumes.
 func TestDeleteActor_WorkerRemovedDetachesVolume(t *testing.T) {
 	t.Parallel()
-	h := harness.New(t, harness.WithPreviewClient())
+	h := harness.New(t, harness.WithPreviewClient(), harness.WithPreviewServer(preview.GateExternalVolumes))
 	as := h.CreateAtespace("team-a")
 	pool := h.CreateWorkerPool("pool1", nil)
 	node := h.Node("a")
@@ -971,7 +970,7 @@ func TestDeleteActor_WorkerRemovedDetachesVolume(t *testing.T) {
 // The resume retries while ate-api catches up.
 func TestDeleteActor_RestoreFailedDetachesVolume(t *testing.T) {
 	t.Parallel()
-	h := harness.New(t, harness.WithPreviewClient())
+	h := harness.New(t, harness.WithPreviewClient(), harness.WithPreviewServer(preview.GateExternalVolumes))
 	as := h.CreateAtespace("team-a")
 	pool := h.CreateWorkerPool("pool1", nil)
 	node := h.Node("a")
@@ -1753,7 +1752,7 @@ func TestResumeActor_RetryWorkerIneligible(t *testing.T) {
 // The resume retries while ate-api catches up.
 func TestResumeActor_WithVolume(t *testing.T) {
 	t.Parallel()
-	h := harness.New(t, harness.WithPreviewClient())
+	h := harness.New(t, harness.WithPreviewClient(), harness.WithPreviewServer(preview.GateExternalVolumes))
 	as := h.CreateAtespace("team-a")
 	pool := h.CreateWorkerPool("pool1", nil)
 	node := h.Node("a")
@@ -1797,7 +1796,7 @@ func TestResumeActor_WithVolume(t *testing.T) {
 // catches up.
 func TestResumeActor_RecordsExternalVolume(t *testing.T) {
 	t.Parallel()
-	h := harness.New(t, harness.WithPreviewClient())
+	h := harness.New(t, harness.WithPreviewClient(), harness.WithPreviewServer(preview.GateExternalVolumes))
 	as := h.CreateAtespace("team-a")
 	pool := h.CreateWorkerPool("pool1", nil)
 	h.AddWorker(pool, h.Node("a"))
@@ -1849,7 +1848,7 @@ func TestResumeActor_RecordsExternalVolume(t *testing.T) {
 // unavailable, so callers like the atenet router retry it.
 func TestResumeActor_VolumeCreateFails(t *testing.T) {
 	t.Parallel()
-	h := harness.New(t, harness.WithPreviewClient())
+	h := harness.New(t, harness.WithPreviewClient(), harness.WithPreviewServer(preview.GateExternalVolumes))
 	as := h.CreateAtespace("team-a")
 	pool := h.CreateWorkerPool("pool1", nil)
 	node := h.Node("a")
@@ -1886,7 +1885,7 @@ func TestResumeActor_VolumeCreateFails(t *testing.T) {
 // unavailable, so callers like the atenet router retry it.
 func TestResumeActor_VolumeAttachFails(t *testing.T) {
 	t.Parallel()
-	h := harness.New(t, harness.WithPreviewClient())
+	h := harness.New(t, harness.WithPreviewClient(), harness.WithPreviewServer(preview.GateExternalVolumes))
 	as := h.CreateAtespace("team-a")
 	pool := h.CreateWorkerPool("pool1", nil)
 	node := h.Node("a")
@@ -1938,7 +1937,7 @@ func TestResumeActor_VolumeAttachFails(t *testing.T) {
 // The resume retries while ate-api catches up.
 func TestResumeActor_VolumeCreateFailsThenDelete(t *testing.T) {
 	t.Parallel()
-	h := harness.New(t, harness.WithPreviewClient())
+	h := harness.New(t, harness.WithPreviewClient(), harness.WithPreviewServer(preview.GateExternalVolumes))
 	as := h.CreateAtespace("team-a")
 	pool := h.CreateWorkerPool("pool1", nil)
 	h.AddWorker(pool, h.Node("a"))
@@ -2026,7 +2025,7 @@ func externalVolumeNames(t *testing.T, h *harness.Harness, atespace string) []st
 // catches up.
 func TestResumeActor_VolumeAttachFailsThenDelete(t *testing.T) {
 	t.Parallel()
-	h := harness.New(t, harness.WithPreviewClient())
+	h := harness.New(t, harness.WithPreviewClient(), harness.WithPreviewServer(preview.GateExternalVolumes))
 	as := h.CreateAtespace("team-a")
 	pool := h.CreateWorkerPool("pool1", nil)
 	w := h.AddWorker(pool, h.Node("a"))
@@ -2058,7 +2057,7 @@ func TestResumeActor_VolumeAttachFailsThenDelete(t *testing.T) {
 // node. Both resumes retry while ate-api catches up.
 func TestResumeActor_PartialVolumeAttachFails(t *testing.T) {
 	t.Parallel()
-	h := harness.New(t, harness.WithPreviewClient())
+	h := harness.New(t, harness.WithPreviewClient(), harness.WithPreviewServer(preview.GateExternalVolumes))
 	as := h.CreateAtespace("team-a")
 	pool := h.CreateWorkerPool("pool1", nil)
 	node := h.Node("a")
@@ -2114,7 +2113,7 @@ func TestResumeActor_PartialVolumeAttachFails(t *testing.T) {
 // resume retries while ate-api catches up.
 func TestResumeActor_WithVolumeOnAnotherNode(t *testing.T) {
 	t.Parallel()
-	h := harness.New(t, harness.WithPreviewClient())
+	h := harness.New(t, harness.WithPreviewClient(), harness.WithPreviewServer(preview.GateExternalVolumes))
 	as := h.CreateAtespace("team-a")
 	pool := h.CreateWorkerPool("pool1", nil)
 	h.AddWorker(pool, h.Node("a"))
@@ -2624,7 +2623,7 @@ func TestSuspendActor_CheckpointUnavailable(t *testing.T) {
 // plugin holds the volume attached to no node.
 func TestSuspendActor_WithVolume(t *testing.T) {
 	t.Parallel()
-	h := harness.New(t, harness.WithPreviewClient())
+	h := harness.New(t, harness.WithPreviewClient(), harness.WithPreviewServer(preview.GateExternalVolumes))
 	as := h.CreateAtespace("team-a")
 	pool := h.CreateWorkerPool("pool1", nil)
 	h.AddWorker(pool, h.Node("a"))
@@ -2657,7 +2656,7 @@ func TestSuspendActor_WithVolume(t *testing.T) {
 // unavailable, so callers retry it.
 func TestSuspendActor_VolumeDetachFails(t *testing.T) {
 	t.Parallel()
-	h := harness.New(t, harness.WithPreviewClient())
+	h := harness.New(t, harness.WithPreviewClient(), harness.WithPreviewServer(preview.GateExternalVolumes))
 	as := h.CreateAtespace("team-a")
 	pool := h.CreateWorkerPool("pool1", nil)
 	node := h.Node("a")
@@ -2859,7 +2858,7 @@ func TestRevertActor_FromCrashed(t *testing.T) {
 // node, and its volume is attached to no node.
 func TestRevertActor_WorkerRemovedDetachesVolume(t *testing.T) {
 	t.Parallel()
-	h := harness.New(t, harness.WithPreviewClient())
+	h := harness.New(t, harness.WithPreviewClient(), harness.WithPreviewServer(preview.GateExternalVolumes))
 	as := h.CreateAtespace("team-a")
 	pool := h.CreateWorkerPool("pool1", nil)
 	w := h.AddWorker(pool, h.Node("a"))
@@ -3249,7 +3248,7 @@ func TestCreateActor_FromDataTagOfAnotherTemplate(t *testing.T) {
 // fails with FAILED_PRECONDITION.
 func TestCreateActor_FromTagWithExternalVolumes(t *testing.T) {
 	t.Parallel()
-	h := harness.New(t, harness.WithPreviewClient())
+	h := harness.New(t, harness.WithPreviewClient(), harness.WithPreviewServer(preview.GateExternalVolumes))
 	as := h.CreateAtespace("team-a")
 	pool := h.CreateWorkerPool("pool1", nil)
 	h.AddWorker(pool, h.Node("a"))
@@ -3369,7 +3368,7 @@ func TestUpdateActor_ActorTemplateNotFound(t *testing.T) {
 // FAILED_PRECONDITION and leaves the actor unchanged.
 func TestUpdateActor_ActorTemplateIncompatibleVolumes(t *testing.T) {
 	t.Parallel()
-	h := harness.New(t, harness.WithPreviewClient())
+	h := harness.New(t, harness.WithPreviewClient(), harness.WithPreviewServer(preview.GateExternalVolumes))
 	as := h.CreateAtespace("team-a")
 	pool := h.CreateWorkerPool("pool1", nil)
 	h.AddWorker(pool, h.Node("a"))
@@ -3600,13 +3599,31 @@ func TestMintActorJwt(t *testing.T) {
 	if claims.Confirmation != nil {
 		t.Fatal("JWT without a certificate digest contains cnf")
 	}
-	req.ClientCertificateSha256 = []byte{1}
-	ctx := metadata.AppendToOutgoingContext(t.Context(), preview.Header, "true")
-	if _, err := h.EgressGateway().MintActorJwt(ctx, req); status.Code(err) != codes.InvalidArgument {
+}
+
+// Mints a JWT, as the egress gateway opted in to preview features, for an
+// existing actor and bound to a client certificate digest. A digest shorter
+// than SHA-256 fails with INVALID_ARGUMENT. A SHA-256 digest succeeds with a
+// JWT whose cnf claim holds the digest as x5t#S256.
+func TestMintActorJwt_ClientCertificate(t *testing.T) {
+	t.Parallel()
+	h := harness.New(t, harness.WithPreviewServer(preview.GateEgressClientCertificates))
+	as := h.CreateAtespace("team-a")
+	pool := h.CreateWorkerPool("pool1", nil)
+	h.AddWorker(pool, h.Node("a"))
+	ref := harness.ActorRef(h.NewActor(as, h.NewTemplate(as, pool)))
+
+	req := &ateapi.MintActorJwtRequest{
+		Actor:                   ref,
+		Audiences:               []string{"https://audience.example"},
+		ExpirationSeconds:       600,
+		ClientCertificateSha256: []byte{1},
+	}
+	if _, err := h.EgressGateway().MintActorJwt(t.Context(), req); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("minting with a short digest: %v, want InvalidArgument", err)
 	}
 	req.ClientCertificateSha256 = make([]byte, 32)
-	resp, err = h.EgressGateway().MintActorJwt(ctx, req)
+	resp, err := h.EgressGateway().MintActorJwt(t.Context(), req)
 	if err != nil {
 		t.Fatalf("minting certificate-bound actor JWT: %v", err)
 	}
@@ -3723,8 +3740,12 @@ func TestCreateActor_GoldenTagDeleting(t *testing.T) {
 	tmpl := h.NewTemplate(as, pool)
 	tmplRef := &ateapi.ObjectRef{Atespace: as, Name: tmpl.GetMetadata().GetName()}
 	h.ObjectStore.On(harness.ObjectStoreCleanupSnapshot).FailNext(harness.ErrStorageFailed)
-	if _, err := h.Control.DeleteActorTemplate(t.Context(), &ateapi.DeleteActorTemplateRequest{ActorTemplate: tmplRef}); err == nil {
-		t.Fatal("DeleteActorTemplate succeeded despite failing object storage")
+	// The Actor Template lease might still be held after the golden tag is written, so retry ABORTs
+	if err := harness.RetryAborted(t.Context(), func() error {
+		_, err := h.Control.DeleteActorTemplate(t.Context(), &ateapi.DeleteActorTemplateRequest{ActorTemplate: tmplRef})
+		return err
+	}); status.Code(err) != codes.Internal {
+		t.Fatalf("DeleteActorTemplate with failing object storage = %v, want Internal", err)
 	}
 	golden, err := h.Control.GetTag(t.Context(), &ateapi.GetTagRequest{Tag: tmpl.GetStatus().GetGoldenSnapshotStatus().GetGoldenTag()})
 	if err != nil {
@@ -3840,7 +3861,7 @@ func TestSuspendActor_ReplacedSnapshotReleaseFails(t *testing.T) {
 // error names the preview opt-in header. No actor is created.
 func TestCreateActor_ExternalVolumesWithoutPreview(t *testing.T) {
 	t.Parallel()
-	h := harness.New(t, harness.WithPreviewClient())
+	h := harness.New(t, harness.WithPreviewClient(), harness.WithPreviewServer(preview.GateExternalVolumes))
 	as := h.CreateAtespace("team-a")
 	pool := h.CreateWorkerPool("pool1", nil)
 	h.AddWorker(pool, h.Node("a"))
@@ -3871,7 +3892,7 @@ func TestCreateActor_ExternalVolumesWithoutPreview(t *testing.T) {
 // volume when the actor is deleted.
 func TestActorLifecycle_WithExternalVolumeClass(t *testing.T) {
 	t.Parallel()
-	h := harness.New(t, harness.WithPreviewClient())
+	h := harness.New(t, harness.WithPreviewClient(), harness.WithPreviewServer(preview.GateExternalVolumes))
 	as := h.CreateAtespace("team-a")
 	pool := h.CreateWorkerPool("pool1", nil)
 	node := h.Node("a")
@@ -3972,7 +3993,7 @@ func TestActorLifecycle_WithExternalVolumeClass(t *testing.T) {
 // exist fails with FAILED_PRECONDITION and creates no actor.
 func TestCreateActor_MissingExternalVolumeClass(t *testing.T) {
 	t.Parallel()
-	h := harness.New(t, harness.WithPreviewClient())
+	h := harness.New(t, harness.WithPreviewClient(), harness.WithPreviewServer(preview.GateExternalVolumes))
 	as := h.CreateAtespace("team-a")
 	if _, err := h.Control.CreateActorTemplate(t.Context(), &ateapi.CreateActorTemplateRequest{ActorTemplate: &ateapi.ActorTemplate{
 		Metadata: &ateapi.ResourceMetadata{Atespace: as, Name: "tmpl-a"},
@@ -4020,7 +4041,7 @@ func TestCreateActor_MissingExternalVolumeClass(t *testing.T) {
 // provisioned fails with FAILED_PRECONDITION and creates no volume.
 func TestResumeActor_DeletedExternalVolumeClass(t *testing.T) {
 	t.Parallel()
-	h := harness.New(t, harness.WithPreviewClient())
+	h := harness.New(t, harness.WithPreviewClient(), harness.WithPreviewServer(preview.GateExternalVolumes))
 	as := h.CreateAtespace("team-a")
 	pool := h.CreateWorkerPool("pool1", nil)
 	h.AddWorker(pool, h.Node("a"))
@@ -4072,7 +4093,7 @@ func TestResumeActor_DeletedExternalVolumeClass(t *testing.T) {
 // options, and can be deleted.
 func TestActorLifecycle_DeleteExternalVolumeClassAfterProvisioning(t *testing.T) {
 	t.Parallel()
-	h := harness.New(t, harness.WithPreviewClient())
+	h := harness.New(t, harness.WithPreviewClient(), harness.WithPreviewServer(preview.GateExternalVolumes))
 	as := h.CreateAtespace("team-a")
 	pool := h.CreateWorkerPool("pool1", nil)
 	node := h.Node("a")
@@ -4170,4 +4191,87 @@ func checkCrashMessage(t *testing.T, actor *ateapi.Actor, parts ...string) {
 			t.Errorf("crash message %q does not contain %q", msg, part)
 		}
 	}
+}
+
+// Suspending an actor whose checkpoint reports required capabilities records
+// them normalized on the actor's snapshot. Resuming fails with
+// RESOURCE_EXHAUSTED, leaves the actor unchanged, and makes no Restore call
+// when no worker advertises them. Once a worker advertises a superset of those
+// capabilities, ResumeActor calls Restore once and transitions the actor to
+// RUNNING. The resume after updating capabilities retries while ate-api
+// catches up.
+func TestSuspendAndResumeActor_RequiredCapabilities(t *testing.T) {
+	t.Parallel()
+	h := harness.New(t)
+	as := h.CreateAtespace("team-a")
+	pool := h.CreateWorkerPool("pool1", nil)
+	node := h.Node("a")
+	w := h.AddWorker(pool, node, harness.WithCapabilities("cap-a-v1", "cap-b-v2"))
+	tmpl := h.NewTemplate(as, pool)
+	running := h.RunningActor(as, tmpl)
+	ref := harness.ActorRef(running)
+
+	beforeSuspend := h.GetActor(ref)
+	node.Atelet.SetCheckpointCapabilities("cap-b-v2", "cap-a-v1")
+	suspended, err := h.Control.SuspendActor(t.Context(), &ateapi.SuspendActorRequest{
+		Actor:   ref,
+		Options: &ateapi.SuspendOptions{Mode: ateapi.DurabilityMode_DURABILITY_MODE_SYNCHRONOUS},
+	})
+	if err != nil {
+		t.Fatalf("SuspendActor: %v", err)
+	}
+	gotSuspended := h.GetActor(ref)
+	uuid := latestSnapshot(t, gotSuspended).GetUuid()
+	wantSnap := actorSnapshot(beforeSuspend, uuid, 2, node.Name, ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED)
+	wantSnap.Capabilities = &ateapi.SnapshotCapabilities{Required: []string{"cap-a-v1", "cap-b-v2"}}
+	wantSuspended := mutated(beforeSuspend, func(a *ateapi.Actor) {
+		a.Status.State = ateapi.ActorState_ACTOR_STATE_SUSPENDED
+		a.Status.WorkerAssignment = nil
+		a.Status.Snapshots = []*ateapi.Snapshot{wantSnap}
+		a.Status.LastAssignedGeneration = 2
+	})
+	if diff := cmp.Diff(wantSuspended, suspended.GetActor(), protocmp.Transform(), ignoreVersion, ignoreUpdateTime); diff != "" {
+		t.Errorf("suspended actor (-want +got):\n%s", diff)
+	}
+
+	// Remove one required capability from the only worker; resume must refuse placement.
+	w.SetCapabilities("cap-a-v1")
+	beforeRefused := h.GetActor(ref)
+	rec := node.Atelet.RecordCalls()
+	err = harness.RetryAborted(t.Context(), func() error {
+		_, err := h.Control.ResumeActor(t.Context(), &ateapi.ResumeActorRequest{Actor: ref})
+		return err
+	})
+	if status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("ResumeActor without required capabilities = %v, want ResourceExhausted", err)
+	}
+	if diff := cmp.Diff(beforeRefused, h.GetActor(ref), protocmp.Transform()); diff != "" {
+		t.Errorf("actor after a refused resume (-want +got):\n%s", diff)
+	}
+	assertCalls(t, rec)
+
+	// Advertise a superset of required capabilities; resume succeeds once
+	// ate-api's worker cache observes the update.
+	w.SetCapabilities("cap-a-v1", "cap-b-v1", "cap-b-v2")
+	rec = node.Atelet.RecordCalls()
+	var resumed *ateapi.ResumeActorResponse
+	h.Eventually("ResumeActor to succeed once worker cache sees updated capabilities", func() bool {
+		var err error
+		resumed, err = h.ResumeActorWithRetries(t.Context(), &ateapi.ResumeActorRequest{Actor: ref})
+		if err == nil {
+			return true
+		}
+		if status.Code(err) != codes.ResourceExhausted {
+			t.Fatalf("ResumeActor with capable worker: %v", err)
+		}
+		return false
+	})
+	wantResumed := mutated(beforeRefused, func(a *ateapi.Actor) {
+		a.Status.State = ateapi.ActorState_ACTOR_STATE_RUNNING
+		a.Status.WorkerAssignment = workerAssignment(w)
+	})
+	if diff := cmp.Diff(wantResumed, resumed.GetActor(), protocmp.Transform(), ignoreVersion, ignoreUpdateTime, ignoreActivationUID); diff != "" {
+		t.Errorf("resumed actor (-want +got):\n%s", diff)
+	}
+	assertCalls(t, rec, harness.AteletRestore)
 }

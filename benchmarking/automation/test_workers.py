@@ -14,6 +14,7 @@
 
 """Unit tests for workers.py: python3 benchmarking/automation/test_workers.py"""
 
+import datetime
 import os
 import subprocess
 import unittest
@@ -29,10 +30,36 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 class ConfigTest(unittest.TestCase):
     def test_defaults(self):
-        self.assertEqual(
-            workers.config({"name": "t", "workerMemory": None}),
-            workers.Config(count=1, sandbox_class="gvisor", memory="", wait_timeout_secs=300, fake_atelet_env=()),
+        for unset in (
+            {},
+            {"workerMemory": None, "workerResources": None, "workerNodeAffinity": None},
+            {"workerResources": {}, "workerNodeAffinity": {}},
+        ):
+            with self.subTest(unset=unset):
+                self.assertEqual(
+                    workers.config({"name": "t", **unset}),
+                    workers.Config(
+                        count=1, sandbox_class="gvisor", memory="", resources={}, node_affinity={},
+                        wait_timeout_secs=300, fake_atelet_env=(),
+                    ),
+                )
+
+    def test_resources_and_node_affinity(self):
+        affinity = {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
+            {"matchExpressions": [{"key": "cloud.google.com/gke-nodepool", "operator": "In", "values": ["big"]}]}
+        ]}}
+        cfg = workers.config(
+            {
+                "name": "t",
+                "workerResources": {"requests": {"cpu": 2, "memory": "1Gi"}, "limits": {"cpu": "128", "memory": "256Gi"}},
+                "workerNodeAffinity": affinity,
+            }
         )
+        # A whole number of cores is passed on as a string.
+        self.assertEqual(
+            cfg.resources, {"requests": {"cpu": "2", "memory": "1Gi"}, "limits": {"cpu": "128", "memory": "256Gi"}}
+        )
+        self.assertEqual(cfg.node_affinity, affinity)
 
     def test_from_test(self):
         cfg = workers.config(
@@ -65,13 +92,34 @@ class ConfigTest(unittest.TestCase):
             {"workerMemory": 8},
             {"workerMemory": 0},
             {"workerMemory": False},
+            {"workerResources": "8Gi"},
+            {"workerResources": []},
+            {"workerResources": {"request": {"memory": "1Gi"}}},
+            {"workerResources": {"requests": "1Gi"}},
+            {"workerResources": {"requests": {"cpu": True}}},
+            {"workerResources": {"requests": {"cpu": float("nan")}}},
+            {"workerResources": {"requests": {"cpu": float("inf")}}},
+            {"workerResources": {"requests": {"memory": None}}},
+            {"workerMemory": "8Gi", "workerResources": {"limits": {"memory": "8Gi"}}},
+            {"workerNodeAffinity": ["pool"]},
+            {"workerNodeAffinity": ""},
+            {"workerNodeAffinity": {"key": datetime.date(2026, 1, 1)}},
+            {"workerWaitTimeout": 0},
+            {"workerWaitTimeout": "0"},
             {"workerWaitTimeout": "5m"},
             {"workerWaitTimeout": "²"},
             {"workerWaitTimeout": True},
+            {"workerWaitTimeout": None},
+            {"workerWaitTimeout": 3.9},
+            {"workerWaitTimeout": float("inf")},
             {"isolate": {"bogus": "1s"}},
         ):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "test 't'"):
                 workers.config({"name": "t", **bad})
+
+    def test_worker_resources_float_quantity(self):
+        cfg = workers.config({"name": "t", "workerResources": {"requests": {"cpu": 0.5}}})
+        self.assertEqual(cfg.resources, {"requests": {"cpu": "0.5"}})
 
 
 class RenderPoolTest(unittest.TestCase):
@@ -96,6 +144,7 @@ class RenderPoolTest(unittest.TestCase):
         self.assertEqual(pool["spec"]["sandboxClasses"], [{"name": "gvisor"}])
         self.assertEqual(pool["spec"]["workerImage"], "ko://go.ate.dev/substrate/cmd/ateworker-gvisor")
         self.assertNotIn("resources", pool["spec"]["template"])
+        self.assertNotIn("nodeAffinity", pool["spec"]["template"])
 
     def test_sized_microvm(self):
         _, pool = self.docs(workers.Config(sandbox_class="microvm", memory="8Gi"))
@@ -105,6 +154,27 @@ class RenderPoolTest(unittest.TestCase):
             pool["spec"]["template"]["resources"],
             {"requests": {"memory": "8Gi"}, "limits": {"memory": "8Gi"}},
         )
+
+    def test_requests_below_limits_and_node_affinity(self):
+        resources = {"requests": {"cpu": "2", "memory": "1Gi"}, "limits": {"cpu": "128", "memory": "256Gi"}}
+        affinity = {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
+            {"matchExpressions": [{"key": "cloud.google.com/gke-nodepool", "operator": "In", "values": ["big"]}]}
+        ]}}
+        _, pool = self.docs(workers.Config(resources=resources, node_affinity=affinity))
+        self.assertEqual(pool["spec"]["template"]["resources"], resources)
+        self.assertEqual(pool["spec"]["template"]["nodeAffinity"], affinity)
+        # The template's tolerations are kept.
+        self.assertEqual(pool["spec"]["template"]["tolerations"][0]["key"], "ate.dev/sandboxClass")
+
+    def test_special_characters_in_json_round_trip(self):
+        odd = "a&b|c/d\\e"
+        resources = {"requests": {"cpu": "2"}, "limits": {"memory": odd}}
+        affinity = {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
+            {"matchExpressions": [{"key": odd, "operator": "In", "values": [odd]}]}
+        ]}}
+        _, pool = self.docs(workers.Config(resources=resources, node_affinity=affinity))
+        self.assertEqual(pool["spec"]["template"]["resources"], resources)
+        self.assertEqual(pool["spec"]["template"]["nodeAffinity"], affinity)
 
 
 def completed(stdout=""):

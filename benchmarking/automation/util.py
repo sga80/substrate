@@ -38,15 +38,14 @@ def run_no_check(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
         print(f"  (took {time.monotonic() - start:.1f}s)", flush=True)
 
 
-def build_and_push(image: str, dockerfile: str) -> str:
-    """docker build (linux/amd64, the cluster architecture) + push, from
-    the repo root."""
+def build_and_push(image: str, dockerfile: str, platform: str = "linux/amd64") -> str:
+    """docker build for platform + push, from the repo root."""
     run(
         [
             "docker",
             "build",
             "--platform",
-            "linux/amd64",
+            platform,
             "-t",
             image,
             "-f",
@@ -68,7 +67,7 @@ def parse_duration_seconds(s: str) -> int:
 
 
 # The keys of a tests.yaml isolate block and the fake-atelet tuning
-# variable each one sets, through deploy.sh --fake-atelet-env.
+# variable each one sets in the fake-atelet-tuning ConfigMap.
 ISOLATE_TUNING = {
     "delay": "FAKE_ATELET_DELAY",
     "delayRun": "FAKE_ATELET_DELAY_RUN",
@@ -116,7 +115,7 @@ def isolate_block(test: dict) -> dict | None:
 def isolate_install_args(test: dict) -> list[str]:
     """Return the ate-setup flags a tests.yaml entry's isolate block
     installs the fake data plane with, or none without a block. The installer
-    only chooses the data plane; the block's tuning goes to deploy.sh."""
+    only chooses the data plane; workers.install writes the block's tuning."""
     return [] if isolate_block(test) is None else ["--fake-data-plane"]
 
 
@@ -133,12 +132,3 @@ def isolate_tuning_env(test: dict) -> list[str]:
             value = "true" if value else "false"
         entries.append(f"{env}={value}")
     return entries
-
-
-def isolate_workload_args(test: dict) -> list[str]:
-    """Return the benchmarking/workloads/deploy.sh flags that tune fake-atelet
-    for a tests.yaml entry's isolate block, or none without a block."""
-    args = []
-    for entry in isolate_tuning_env(test):
-        args += ["--fake-atelet-env", entry]
-    return args

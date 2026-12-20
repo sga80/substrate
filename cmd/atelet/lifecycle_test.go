@@ -35,6 +35,7 @@ import (
 	"go.ate.dev/substrate/cmd/atelet/internal/ateletpath"
 	"go.ate.dev/substrate/cmd/atelet/internal/filecache"
 	"go.ate.dev/substrate/cmd/atelet/internal/snapshottracker"
+	"go.ate.dev/substrate/cmd/atelet/internal/trash"
 	"go.ate.dev/substrate/cmd/atelet/internal/trustbundle"
 	"go.ate.dev/substrate/internal/apierror"
 	"go.ate.dev/substrate/internal/ateattr"
@@ -91,6 +92,8 @@ type fakeWorker struct {
 	// checkpointErr, if set, fails every CheckpointWorkload after it recorded
 	// the request, before it writes any snapshot file.
 	checkpointErr error
+	// checkpointCapabilities, if set, is returned on CheckpointWorkloadResponse.
+	checkpointCapabilities *ateworkerpb.SnapshotCapabilities
 	// actorDirs records the ActorDirs each RPC arrived with, by RPC name.
 	actorDirs map[string]*ateworkerpb.ActorDirs
 	// preserveRestoreDir records the PreserveRestoreDir flag from the most
@@ -195,7 +198,10 @@ func (f *fakeWorker) CheckpointWorkload(ctx context.Context, req *ateworkerpb.Ch
 	if f.onCheckpoint != nil {
 		f.onCheckpoint()
 	}
-	resp := &ateworkerpb.CheckpointWorkloadResponse{SnapshotFiles: names}
+	resp := &ateworkerpb.CheckpointWorkloadResponse{
+		SnapshotFiles: names,
+		Capabilities:  proto.CloneOf(f.checkpointCapabilities),
+	}
 	if f.stopsWorkload {
 		f.setStoppedBy(resp)
 	}
@@ -333,7 +339,9 @@ func runLocalSnapshotGC(t *testing.T, fidelity ateletpb.SnapshotFidelity, useDir
 	sandboxRec := testSandboxRecord(release)
 	spec := &ateletpb.WorkloadSpec{
 		Containers: []*ateletpb.Container{{Name: "app", Image: pinnedImage, Command: []string{"/bin/app"}}},
+		Volumes:    []*ateletpb.Volume{{Name: "meta", SystemInfo: metadataVolumeSpec()}},
 	}
+	activationUIDFile := filepath.Join(ateletpath.SystemInfoVolumeRoot(actorUID, "meta"), "identity", "activation-uid")
 
 	advertiseRuntime(t, s, sandboxRec)
 	runResp, err := s.Run(ctx, &ateletpb.RunRequest{
@@ -360,6 +368,9 @@ func runLocalSnapshotGC(t *testing.T, fidelity ateletpb.SnapshotFidelity, useDir
 	worker.mu.Unlock()
 	if runUID != activationUID {
 		t.Errorf("RunWorkload activation_uid = %q, want %q", runUID, activationUID)
+	}
+	if got, err := os.ReadFile(activationUIDFile); err != nil || string(got) != activationUID {
+		t.Errorf("after Run: activation-uid file = %q (err %v), want %q", got, err, activationUID)
 	}
 
 	// Async suspend: a deferred checkpoint, which leaves the snapshot on this node.
@@ -419,6 +430,9 @@ func runLocalSnapshotGC(t *testing.T, fidelity ateletpb.SnapshotFidelity, useDir
 	worker.mu.Unlock()
 	if restoredUID != restoreUID {
 		t.Errorf("RestoreWorkload activation_uid = %q, want %q", restoredUID, restoreUID)
+	}
+	if got, err := os.ReadFile(activationUIDFile); err != nil || string(got) != restoreUID {
+		t.Errorf("after Restore: activation-uid file = %q (err %v), want %q", got, err, restoreUID)
 	}
 	if got := worker.restored["checkpoint.img"]; got != "guest-memory" {
 		t.Fatalf("restore staged %q for worker, want the pause snapshot's %q", got, "guest-memory")
@@ -668,7 +682,7 @@ func TestActivationFailureBeforeRegistration(t *testing.T) {
 			spec := &ateletpb.WorkloadSpec{Volumes: []*ateletpb.Volume{{
 				Name: "trust", SystemInfo: trustVolumeSpec("ca.pem"),
 			}}}
-			registered, err := refresher.Register(actorUID, resources.ActorRef{Atespace: "team-a", Name: "actor-1"}, systemInfoVolumesFor(actorUID, spec))
+			registered, err := refresher.Register(actorUID, resources.ActorRef{Atespace: "team-a", Name: "actor-1"}, "", systemInfoVolumesFor(actorUID, spec))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1237,7 +1251,7 @@ func TestTerminateWithoutWorkerPodUID(t *testing.T) {
 		snapshotName = "pause-snap-1"
 	)
 
-	if err := actordirs.ResetActorDirs(actorUID); err != nil {
+	if err := actordirs.New(nil).ResetActorDirs(t.Context(), actorUID); err != nil {
 		t.Fatalf("ResetActorDirs: %v", err)
 	}
 	snapshotDir := ateletpath.LocalSnapshotDir(actorUID, snapshotName)
@@ -1695,6 +1709,8 @@ func TestImmediateCheckpointWithoutLocalCopy(t *testing.T) {
 	a := runPluginActor(t)
 	var workerCheckpoints atomic.Int32
 	a.worker.onCheckpoint = func() { workerCheckpoints.Add(1) }
+	wantCaps := []string{"cap-a-v1", "cap-b-v2"}
+	a.worker.checkpointCapabilities = &ateworkerpb.SnapshotCapabilities{Required: wantCaps}
 	snap := a.snapshot("suspend-snap-1", 1)
 	// A file where the local checkpoint directory belongs fails the move.
 	if err := os.WriteFile(ateletpath.LocalCheckpointsDir(pluginActorUID), nil, 0o600); err != nil {
@@ -1714,6 +1730,9 @@ func TestImmediateCheckpointWithoutLocalCopy(t *testing.T) {
 	}
 	if got := st.GetLatestDurable(); !proto.Equal(got.GetSnapshot(), snap) || got.GetDurableCompleteTime() == nil {
 		t.Errorf("latest_durable = %v, want %v with its upload time", got, snap)
+	}
+	if got := st.GetLatestDurable().GetCapabilities().GetRequired(); !slices.Equal(got, wantCaps) {
+		t.Errorf("latest_durable capabilities = %v, want %v", got, wantCaps)
 	}
 	if got := a.s.snapshots.State(pluginActorUID); !proto.Equal(got, st) {
 		t.Errorf("tracked state = %v, want %v, as Checkpoint returned", got, st)
@@ -1828,25 +1847,28 @@ func TestRetriedCheckpointAnswersFromCommittedSnapshot(t *testing.T) {
 		deferred  = ateletpb.UploadMode_UPLOAD_MODE_DEFERRED
 		immediate = ateletpb.UploadMode_UPLOAD_MODE_IMMEDIATE
 	)
+	wantCaps := []string{"cap-a-v1", "cap-b-v2"}
 	for _, tc := range []struct {
-		name         string
-		first, retry ateletpb.UploadMode
-		detachFirst  bool
-		wantLocal    bool
-		wantDurable  bool
+		name                   string
+		first, retry           ateletpb.UploadMode
+		checkpointCapabilities *ateworkerpb.SnapshotCapabilities
+		detachFirst            bool
+		wantLocal              bool
+		wantDurable            bool
 	}{
-		{name: "deferred", first: deferred, retry: deferred, wantLocal: true},
-		{name: "immediate", first: immediate, retry: immediate, wantLocal: true, wantDurable: true},
-		{name: "deferred then immediate", first: deferred, retry: immediate, wantLocal: true, wantDurable: true},
-		{name: "immediate then deferred", first: immediate, retry: deferred, wantLocal: true, wantDurable: true},
-		{name: "deferred after detach", first: deferred, retry: deferred, detachFirst: true, wantDurable: true},
-		{name: "immediate after detach", first: deferred, retry: immediate, detachFirst: true, wantDurable: true},
+		{name: "deferred", first: deferred, retry: deferred, checkpointCapabilities: &ateworkerpb.SnapshotCapabilities{Required: wantCaps}, wantLocal: true},
+		{name: "immediate", first: immediate, retry: immediate, checkpointCapabilities: &ateworkerpb.SnapshotCapabilities{}, wantLocal: true, wantDurable: true},
+		{name: "deferred then immediate", first: deferred, retry: immediate, checkpointCapabilities: &ateworkerpb.SnapshotCapabilities{Required: wantCaps}, wantLocal: true, wantDurable: true},
+		{name: "immediate then deferred", first: immediate, retry: deferred, checkpointCapabilities: &ateworkerpb.SnapshotCapabilities{Required: wantCaps}, wantLocal: true, wantDurable: true},
+		{name: "deferred after detach", first: deferred, retry: deferred, checkpointCapabilities: &ateworkerpb.SnapshotCapabilities{Required: wantCaps}, detachFirst: true, wantDurable: true},
+		{name: "immediate after detach", first: deferred, retry: immediate, checkpointCapabilities: &ateworkerpb.SnapshotCapabilities{Required: wantCaps}, detachFirst: true, wantDurable: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := runPluginActor(t)
 			a.s.snapshots = snapshottracker.New(t.Context(), &trackerStore{s: a.s}, clock.RealClock{})
 			var workerCheckpoints atomic.Int32
 			a.worker.onCheckpoint = func() { workerCheckpoints.Add(1) }
+			a.worker.checkpointCapabilities = tc.checkpointCapabilities
 			snap := a.snapshot("snap-1", 1)
 			if _, err := a.checkpoint(t, snap, tc.first); err != nil {
 				t.Fatalf("Checkpoint: %v", err)
@@ -1886,6 +1908,20 @@ func TestRetriedCheckpointAnswersFromCommittedSnapshot(t *testing.T) {
 			}
 			if got := st.GetLatestDurable().GetSnapshot(); proto.Equal(got, snap) != tc.wantDurable {
 				t.Errorf("latest_durable = %v, want durable = %v", got, tc.wantDurable)
+			}
+			var wantReportCaps *ateletpb.SnapshotCapabilities
+			if len(tc.checkpointCapabilities.GetRequired()) > 0 {
+				wantReportCaps = &ateletpb.SnapshotCapabilities{Required: tc.checkpointCapabilities.GetRequired()}
+			}
+			if tc.wantLocal {
+				if got := st.GetLatestLocal().GetCapabilities(); !proto.Equal(got, wantReportCaps) {
+					t.Errorf("latest_local capabilities = %v, want %v", got, wantReportCaps)
+				}
+			}
+			if tc.wantDurable {
+				if got := st.GetLatestDurable().GetCapabilities(); !proto.Equal(got, wantReportCaps) {
+					t.Errorf("latest_durable capabilities = %v, want %v", got, wantReportCaps)
+				}
 			}
 			if got := slices.Contains(a.store.keys(), manifestKey("snap-1")); got != tc.wantDurable {
 				t.Errorf("snapshot uploaded = %v, want %v", got, tc.wantDurable)
@@ -2333,7 +2369,7 @@ func TestTrackerStoreUploadLocalSnapshot(t *testing.T) {
 
 	// Once the local copy is pruned, a retry sees the remote manifest and
 	// reports uploaded = false.
-	if err := snapshottracker.PruneLocalCheckpoints(t.Context(), pluginActorUID); err != nil {
+	if err := (*snapshottracker.Tracker)(nil).PruneLocalCheckpoints(t.Context(), pluginActorUID); err != nil {
 		t.Fatalf("PruneLocalCheckpoints: %v", err)
 	}
 	uploaded, err = st.UploadLocalSnapshot(t.Context(), pluginActorUID, snapshottracker.SnapshotRef{Snapshot: snap})
@@ -2777,7 +2813,7 @@ func TestPromoteSnapshotFoundAlreadyUploaded(t *testing.T) {
 	if _, err := (&trackerStore{s: a.s}).UploadLocalSnapshot(t.Context(), pluginActorUID, snapshottracker.SnapshotRef{Snapshot: snap}); err != nil {
 		t.Fatalf("UploadLocalSnapshot: %v", err)
 	}
-	if err := snapshottracker.PruneLocalCheckpoints(t.Context(), pluginActorUID); err != nil {
+	if err := (*snapshottracker.Tracker)(nil).PruneLocalCheckpoints(t.Context(), pluginActorUID); err != nil {
 		t.Fatalf("PruneLocalCheckpoints: %v", err)
 	}
 
@@ -4058,5 +4094,147 @@ func TestCheckpointKeepsWorkerUnavailable(t *testing.T) {
 	a.worker.checkpointErr = nil
 	if got := checkpointCode(); got != codes.OK {
 		t.Fatalf("Checkpoint with the worker back: code = %v, want %v", got, codes.OK)
+	}
+}
+
+// TestCheckpointRetiresDirsAndSnapshotsAsync verifies that Checkpoint returns
+// without waiting for background unlinking of durable-dir or superseded local
+// snapshots, and that starting the trash reaper drains both .trash directories.
+func TestCheckpointRetiresDirsAndSnapshotsAsync(t *testing.T) {
+	useTempNodeDirs(t)
+	ctx := t.Context()
+
+	const (
+		atespace     = "ate-demo"
+		actorName    = "trash-actor"
+		actorUID     = "11111111-2222-3333-4444-555555555555"
+		workerPodUID = "66666666-7777-8888-9999-aaaaaaaaaaaa"
+	)
+
+	worker := &fakeWorker{snapshotFiles: map[string]string{"checkpoint.img": "guest-memory"}, workerEpoch: 1}
+	serveFakeWorker(t, worker)
+
+	host := imageVolumeTestRegistry(t)
+	pinnedImage := pushTestImage(t, host+"/actor:v1", singleFileLayer(t, "bin/app", "app"))
+	release := newGVisorTestRelease(t)
+
+	// Keep the reaper unstarted across Checkpoint 1, Restore, and Checkpoint 2
+	// so we prove both durable-dir and superseded snap-1 move into .trash
+	// before any background removal runs.
+	reaper := trash.New(ctx)
+	s := &Atelet{
+		workerDialer:      newWorkerDialer(1),
+		imageCache:        newImageVolumeStore(t),
+		sandboxAssetCache: newTestAssetCache(t),
+		anonGCSClient:     fakeObjectStorage{data: release.tarball},
+		systemInfoVolumes: newSystemInfoVolumeRefresher(nil, nil),
+		snapshots:         snapshottracker.New(ctx, nil, clock.RealClock{}, snapshottracker.WithTrashReaper(reaper)),
+		actorDirs:         actordirs.New(reaper),
+		checkpointTimeout: defaultCheckpointTimeout,
+	}
+	sandboxRec := testSandboxRecord(release)
+	spec := &ateletpb.WorkloadSpec{
+		Containers: []*ateletpb.Container{{Name: "app", Image: pinnedImage, Command: []string{"/bin/app"}}},
+	}
+
+	advertiseRuntime(t, s, sandboxRec)
+	if _, err := s.Run(ctx, &ateletpb.RunRequest{
+		ActivationUid:         "9947dd8d-f20a-4708-9fd0-1a00f1903519",
+		Atespace:              atespace,
+		ActorName:             actorName,
+		ActorUid:              actorUID,
+		ActorTemplateAtespace: "default",
+		ActorTemplateName:     "counter",
+		WorkerPodUid:          workerPodUID,
+		SandboxRuntime:        runtimeFor(t, sandboxRec),
+		Spec:                  spec,
+	}); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	// Populate durable-dir to simulate workspace files.
+	wsFile := filepath.Join(ateletpath.DurableDirVolumeMountsDir(actorUID), "ws", "file.txt")
+	if err := os.MkdirAll(filepath.Dir(wsFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(wsFile, []byte("workspace"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.Checkpoint(ctx, &ateletpb.CheckpointRequest{
+		Atespace:              atespace,
+		ActorName:             actorName,
+		ActorUid:              actorUID,
+		ActorTemplateAtespace: "default",
+		ActorTemplateName:     "counter",
+		WorkerPodUid:          workerPodUID,
+		Spec:                  spec,
+		Snapshot:              lifecycleSnapshot(actorUID, "snap-1", 1, ateletpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY),
+		UploadConfig:          deferredUploadConfig(),
+	}); err != nil {
+		t.Fatalf("Checkpoint 1: %v", err)
+	}
+
+	// durable-dir is immediately empty and its old tree sits in ActorsTrashDir.
+	if entries, err := os.ReadDir(ateletpath.DurableDirVolumeMountsDir(actorUID)); err != nil || len(entries) != 0 {
+		t.Fatalf("DurableDirVolumeMountsDir after Checkpoint 1: entries=%v err=%v, want empty", entries, err)
+	}
+	if entries, err := os.ReadDir(ateletpath.ActorsTrashDir()); err != nil || len(entries) == 0 {
+		t.Fatalf("ActorsTrashDir after Checkpoint 1: entries=%v err=%v, want retired dirs", entries, err)
+	}
+
+	if _, err := s.Restore(ctx, &ateletpb.RestoreRequest{
+		ActivationUid:         "387adf79-f4de-4bb6-b4cf-c19df3566b3c",
+		Atespace:              atespace,
+		ActorName:             actorName,
+		ActorUid:              actorUID,
+		ActorTemplateAtespace: "default",
+		ActorTemplateName:     "counter",
+		WorkerPodUid:          workerPodUID,
+		SandboxRuntime:        runtimeFor(t, sandboxRec),
+		Spec:                  spec,
+		Snapshot:              lifecycleSnapshot(actorUID, "snap-1", 1, ateletpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY),
+	}); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	if _, err := s.Checkpoint(ctx, &ateletpb.CheckpointRequest{
+		Atespace:              atespace,
+		ActorName:             actorName,
+		ActorUid:              actorUID,
+		ActorTemplateAtespace: "default",
+		ActorTemplateName:     "counter",
+		WorkerPodUid:          workerPodUID,
+		Spec:                  spec,
+		Snapshot:              lifecycleSnapshot(actorUID, "snap-2", 2, ateletpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY),
+		UploadConfig:          deferredUploadConfig(),
+	}); err != nil {
+		t.Fatalf("Checkpoint 2: %v", err)
+	}
+
+	// Superseded snap-1 is gone from local-checkpoint/ and sits in
+	// SnapshotsTrashDir before the reaper starts; snap-2 stays.
+	if _, err := os.Stat(ateletpath.LocalSnapshotDir(actorUID, "snap-1")); !os.IsNotExist(err) {
+		t.Fatalf("snap-1 still in local-checkpoint/: %v", err)
+	}
+	if _, err := os.Stat(ateletpath.LocalSnapshotDir(actorUID, "snap-2")); err != nil {
+		t.Fatalf("snap-2 missing: %v", err)
+	}
+	if entries, err := os.ReadDir(ateletpath.SnapshotsTrashDir()); err != nil || len(entries) == 0 {
+		t.Fatalf("SnapshotsTrashDir after Checkpoint 2: entries=%v err=%v, want retired snap-1", entries, err)
+	}
+
+	// Starting the reaper drains both .trash directories asynchronously.
+	reaper.Start()
+	t.Cleanup(func() {
+		_ = reaper.Wait(context.Background())
+	})
+	if err := reaper.WaitIdle(ctx); err != nil {
+		t.Fatalf("WaitIdle: %v", err)
+	}
+	for _, dir := range []string{ateletpath.ActorsTrashDir(), ateletpath.SnapshotsTrashDir()} {
+		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+			t.Fatalf("%s not empty after WaitIdle: entries=%v err=%v", dir, entries, err)
+		}
 	}
 }

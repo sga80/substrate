@@ -36,6 +36,14 @@ Using a gated feature in the Control API requires enabling the gate on the serve
 <!-- BEGIN GENERATED: preview-gates -->
 <!-- Do not edit this section by hand. Edit internal/preview/preview.go and run hack/update/codegen.sh. -->
 
+### `ActorActivationUIDMetadata`
+
+Lets a systemInfo volume's `actorMetadata` data source project `ACTOR_METADATA_FIELD_ACTIVATION_UID`, which identifies the actor's current run or restore.
+
+- Enable: `--preview=ActorActivationUIDMetadata` on the server and client opt-in (`kubectl ate --preview` or `Ate-Preview-Allowed: true`).
+- Version: introduced in v1.2 (off by default).
+- Docs: [SystemInfo Volumes](api-guide.md#systeminfo-volumes)
+
 ### `ActorIPv6`
 
 Adds IPv6 to actor networks on workers whose Pods have an IPv6 address (required on IPv6-only clusters). Actor networks retain their private IPv4 link for ingress, DNS, and wakeup probes, so applications must listen on IPv4 or a dual-stack socket.
@@ -43,6 +51,14 @@ Adds IPv6 to actor networks on workers whose Pods have an IPv6 address (required
 - Enable: `--preview=ActorIPv6` on the server (no client opt-in required).
 - Version: introduced in v1.1 (off by default).
 - Docs: [Egress Traffic](../guides/egress-traffic.md)
+
+### `AsyncTrash`
+
+Retires actor directories and superseded local snapshots into per-mount `.trash` directories for background removal instead of deleting them synchronously. Even when disabled, `atelet` sweeps leftover `.trash` entries in the background at startup for rollback safety.
+
+- Enable: `--preview=AsyncTrash` on the server (no client opt-in required).
+- Version: introduced in v1.2 (off by default).
+- Docs: [Observability](../guides/observability.md)
 
 ### `EgressClientCertificates`
 
@@ -70,7 +86,7 @@ Lets an `ActorTemplate` define outbound network rules (`golden_egress_policy`) f
 
 ### `IngressCache`
 
-Caches `<atespace>/<actor>` to worker IP bindings in `atenet-router` (`--atenet-dataplane=envoy`) so bodiless HTTP requests to warm actors bypass `ext_proc`, lowering ingress latency and reducing `ResumeActor` load on `ate-api-server`.
+Caches `<atespace>/<actor>` to worker IP bindings in `atenet-router` (`--atenet-dataplane=envoy`) so bodiless HTTP requests—and requests with a body that opt in via `x-ate-no-router-replay: true`—bypass `ext_proc`, lowering ingress latency and reducing `ResumeActor` load on `ate-api-server`.
 
 - Enable: `--preview=IngressCache` on the server (no client opt-in required).
 - Version: introduced in v1.1 (off by default).

@@ -22,7 +22,7 @@ every setting with its environment variable.
 | `--atenet-dataplane envoy\|agentgateway` | atenet ingress and egress dataplane (default `envoy`) |
 | `--no-atenet-router` | Do not install atenet-router, and delete one that `ate-setup` installed. `ATE_INSTALL_NO_ATENET_ROUTER=true` when the flag is absent |
 | `--no-atenet-egress` | Do not install atenet-egress and the bundled credential provider, and delete those that `ate-setup` installed. `ATE_INSTALL_NO_ATENET_EGRESS=true` when the flag is absent |
-| `--rollout-timeout DURATION` | Readiness timeout for workloads (default `60s`). It also governs the podcertificate-controller and CSI waits, which stay at their 120s default until it is passed |
+| `--rollout-timeout DURATION` | Readiness timeout for workloads (default `60s`). It also governs the podcertificate-controller, bundled PostgreSQL, and CSI waits, which stay at their 120s default until it is passed |
 | `--podcert-workers-per-signer N` | Concurrent workers per podcertificate-controller signer |
 | `--cluster-size size0\|size10` | Footprint profile (default `size0`). `size10` assumes a dedicated PostgreSQL node: it resizes the bundled StatefulSet and its `postgresql.conf`, pins the apiserver's connection pool, and raises the podcertificate-controller's API rate limits. `ATE_INSTALL_CLUSTER_SIZE` when the flag is absent |
 | `--ateapi-postgres-storage-class NAME` | StorageClass for the bundled PostgreSQL volume instead of the cluster default, such as `dynamic-rwo` on GKE so C4 and N4 nodes can attach it. An existing install must delete the postgres StatefulSet and its claim first. `ATE_API_POSTGRES_STORAGE_CLASS` when the flag is absent |
@@ -33,7 +33,8 @@ every setting with its environment variable.
 | `--egress-gateway-extra-spiffe-ids IDS` | Comma-separated SPIFFE IDs that hold ate-api-server's `egress_gateway` role next to atenet-egress, such as a credential provider that mints actor JWTs. ate-setup passes atenet-egress's ID and then each listed ID as repeated `--egress-gateway-spiffe-id` flags; unset passes none, leaving ate-api-server's default. `ATE_EGRESS_GATEWAY_EXTRA_SPIFFE_IDS` when the flag is absent |
 | `--default-egress-gateway-address HOST:PORT` | Address of the egress gateway that each actor's atunnel dials (default `atenet-egress.ate-system.svc:443`, or none with `--no-atenet-egress`). `deploy ate-system` and `deploy apiserver` pass it to ate-api-server as `--default-egress-gateway-address`. `ATE_DEFAULT_EGRESS_GATEWAY_ADDRESS` when the flag is absent |
 | `--experimental-additional-egress-extproc-service NS/SVC:PORT` | External processor authorization filter |
-| `--egress-upstream-ca-bundle-configmap NAME[/KEY]` | ConfigMap in `ate-system` whose key (default `ca.crt`) replaces the roots atenet-egress trusts for HTTPS origins, for origins signed by a private CA. See [`docs/guides/egress-credential-injection.md`](../../docs/guides/egress-credential-injection.md#origins-signed-by-a-private-ca). `ATE_EGRESS_UPSTREAM_CA_BUNDLE_CONFIGMAP` when the flag is absent |
+| `--egress-upstream-ca-bundle-configmap NAME[/KEY]` | ConfigMap in `ate-system` whose key (default `ca.crt`) replaces the roots atenet-egress trusts for HTTPS origins on either dataplane, for origins signed by a private CA. See [`docs/guides/egress-credential-injection.md`](../../docs/guides/egress-credential-injection.md#origins-signed-by-a-private-ca). `ATE_EGRESS_UPSTREAM_CA_BUNDLE_CONFIGMAP` when the flag is absent |
+| `--egress-pep-cache-ttl DURATION` | Local policy cache TTL for Envoy's egress PEP filter in whole seconds (default `5s`; `0s` disables local caching). `ATE_EGRESS_PEP_CACHE_TTL` when the flag is absent |
 | `--credential-provider JSON` | Required by `deploy ate-system` and `deploy atenet`, except with `--no-atenet-egress`. A JSON object: `{"name":"k8s.io"}` deploys and uses the bundled Kubernetes Secrets provider, with a NetworkPolicy that admits only the egress gateway; `{"enabled":false}` turns egress credential injection off; `{"name":"<provider>","address":"<host>:<port>"}` uses a provider you deploy yourself. A JSON array of provider objects selects several, each serving the `ate-secret://` URIs its name is the host of. See [`docs/guides/egress-credential-injection.md`](../../docs/guides/egress-credential-injection.md). `ATE_CREDENTIAL_PROVIDER` when the flag is absent |
 | `--ateapi-log-level LEVEL` | ate-api-server log level: `debug`, `info`, `warn`, or `error`. Written to the `ate-api-config` ConfigMap on every deploy when set; unset keeps the installed level (`info` on a new install). Changing the level updates the env-hash annotation and rolls `ate-api-server`. `ATE_API_LOG_LEVEL` when the flag is absent |
 | `--otlp-endpoint URL` | Send control plane telemetry to `URL` instead of the cluster default (see [`benchmarking/telemetry/README.md`](../../benchmarking/telemetry/README.md)). `ATE_OTLP_ENDPOINT` when the flag is absent |
@@ -84,8 +85,11 @@ install gVisor only.
 
 `REPO` has to hold every image the install deploys, all under `TAG`, including
 `envoy-dataplane`, which a build from source builds from a Dockerfile with
-`docker buildx` (so that build needs `docker` as well as `ko`). An install that
-needs an image `REPO` lacks fails naming it.
+`docker buildx` (so that build needs `docker` with the buildx plugin as well as
+`ko`). When building `envoy-dataplane` from source, `deploy ate-system`,
+`deploy atenet`, and `publish release-images` check for the plugin before they
+build or change anything. An install that needs an image `REPO` lacks fails
+naming it.
 
 The images a release publishes to `ghcr.io/agent-substrate/substrate`, with
 `publish release-images`, leave out the demos and the benchmarking fakes; see
@@ -193,7 +197,7 @@ When `ate-api-server` is deployed with the `ExternalVolumes` preview gate enable
 
 `--benchmark-actor-memory` is a global flag (`BENCHMARK_ACTOR_MEMORY` when it
 is absent); the other two are flags of the benchmark commands. See
-[`benchmarking/README.md`](../../benchmarking/README.md).
+[`docs/guides/benchmarking.md`](../../docs/guides/benchmarking.md).
 
 ## Demos
 

@@ -88,7 +88,7 @@ kubectl get deployment atenet-router -n ate-system >/dev/null 2>&1 || {
 RUNNING_WORKERS="$(kubectl get pods -n benchmark-workloads --no-headers 2>/dev/null | grep -c ' Running ' || true)"
 if (( RUNNING_WORKERS < 1 )); then
   echo "ERROR: no workers Running in benchmark-workloads. Run:" >&2
-  echo "  benchmarking/workloads/deploy.sh --deploy --worker-count ${ACTORS} --sandbox-class gvisor" >&2
+  echo "  ./benchmarking/deploy_workloads.sh --deploy --worker-count ${ACTORS} --sandbox-class gvisor" >&2
   exit 1
 fi
 
@@ -165,12 +165,12 @@ subs = {
     "IMAGE": os.environ["IMAGE"],
     "TAG": os.environ["TAG"],
     "NAME": test["name"],
-    "DEST": os.environ["DEST"],
     "ATE_ATEAPI_CLIENT_AUTH": os.environ.get("ATE_ATEAPI_CLIENT_AUTH", "cert"),
     **nighthawk_ingress.job_subs(test),
 }
 tmpl = nighthawk_ingress.job_tmpl("benchmarking/automation/manifests")
-print(orchestrator.render_template(tmpl, subs))
+extra_args = ["--dest", os.environ["DEST"]]
+print(orchestrator.render_template(tmpl, subs, extra_args))
 EOF
 
 # --- wait, streaming the runner's own log lines --------------------------------
@@ -198,6 +198,7 @@ if [[ "${STATUS}" == "complete" ]]; then
     gcloud storage cat "${CAPACITY}"
   fi
   kubectl delete job "${JOB}" -n "${NAMESPACE}" >/dev/null
+  kubectl delete configmap "${JOB}" -n "${NAMESPACE}" --ignore-not-found >/dev/null
   echo ">>> ${NAME}: complete (tag ${TAG})"
 else
   echo ">>> ${NAME}: ${STATUS} — job/${JOB} kept for debugging:" >&2

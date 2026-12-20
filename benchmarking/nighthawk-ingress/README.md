@@ -123,7 +123,7 @@ requests 2×`envoyCpu` CPUs; the runner requests `clientConcurrency`+1).
 go run ./cmd/ate-setup deploy ate-system \
   --credential-provider='{"name":"k8s.io"}' \
   --ingress-allowed-spiffe-ids=spiffe://cluster.local/ns/benchmarking/sa/benchmark-runner
-benchmarking/workloads/deploy.sh --deploy --worker-count 50 --sandbox-class gvisor
+./benchmarking/deploy_workloads.sh --deploy --worker-count 50 --sandbox-class gvisor
 ```
 
 Then each benchmark run is one command, ~8–10 min:
@@ -168,7 +168,7 @@ Start with `capacity.json`, drill into `stats.jsonl`:
 | `stats.jsonl` | one record per stage: Nighthawk's builtin metrics under `metric_nighthawk.builtin_*` keys (note: `achieved_rps` counts requests *sent*, errors included), status counts, latency percentiles, and the stage's `failed_thresholds` |
 | `results.json` | full session, 1:1 with Nighthawk's output |
 | `spec.textproto`, `output.textproto` | exact Nighthawk input/output, for reproducibility |
-| `status.json`, `logs.txt` | run metadata + process logs |
+| `status.json`, `logs.txt` | run metadata (also written alongside `stats.jsonl`, when within 1 MiB, to the `--status-configmap` ConfigMap in `benchmarking` when set) + process logs |
 
 ## Tuning
 

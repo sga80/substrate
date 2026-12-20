@@ -62,6 +62,10 @@ const (
 // DefaultRolloutTimeout is the default wait timeout for workload rollouts.
 const DefaultRolloutTimeout = 60 * time.Second
 
+// DefaultEgressPEPCacheTTL is the default local policy cache TTL for Envoy's
+// egress PEP filter.
+const DefaultEgressPEPCacheTTL = 5 * time.Second
+
 // Size10PostgresPoolParams is appended to the bundled read/write connection on
 // size10 clusters. pgxpool defaults MaxConns to max(4, runtime.NumCPU()), which
 // under-uses the size10 server's raised max_connections; pinning the pool makes
@@ -228,6 +232,14 @@ type Config struct {
 	// EnvoyConcurrency overrides --concurrency on the envoy container in atenet-egress.
 	EnvoyConcurrency int
 
+	// EgressPEPCacheTTL sets the local policy cache TTL for Envoy's
+	// envoy_substrate_egress_pep filter (ATE_EGRESS_PEP_CACHE_TTL). Zero
+	// disables local caching so every MITM request goes to ext_proc.
+	EgressPEPCacheTTL time.Duration
+	// EgressPEPCacheTTLSet records whether EgressPEPCacheTTL was explicitly
+	// supplied rather than left at the zero value of a struct literal.
+	EgressPEPCacheTTLSet bool
+
 	// ClusterSize is the footprint profile (ATE_INSTALL_CLUSTER_SIZE): size0
 	// or size10.
 	ClusterSize string
@@ -263,7 +275,7 @@ type Config struct {
 	AdditionalEgressExtprocService string
 
 	// EgressUpstreamCABundle is the ConfigMap key in ate-system that replaces
-	// the roots the Envoy egress gateway trusts when it opens TLS to an
+	// the roots the egress gateway trusts when it opens TLS to an
 	// origin. The zero value keeps the roots in the gateway image.
 	EgressUpstreamCABundle EgressUpstreamCABundle
 
@@ -461,22 +473,19 @@ func (c *Config) PostgresSchemaName() string {
 	return DefaultPostgresSchema
 }
 
-// WaitTimeout returns how long to wait for a workload whose historical timeout
-// was historical.
+// WaitTimeout returns RolloutTimeout when rolloutTimeout was set explicitly
+// (flag, environment, or config file), and defaultTimeout otherwise.
 //
-// The shell installer applied --rollout-timeout to the ate-system rollouts
-// only; the podcertificate-controller wait and the CSI driver waits were fixed
-// at 120s because they are the slow bootstrap paths — an image pull on a cold
-// cluster, in the CSI case a driver being torn down and reinstalled. Honoring
-// the flag everywhere would let its 60s default halve exactly those waits.
-//
-// So the flag now reaches every wait, but only when someone asked for it. Left
-// alone, each site keeps the timeout the scripts gave it.
-func (c *Config) WaitTimeout(historical time.Duration) time.Duration {
+// Slow bootstrap waits such as the podcertificate controller, bundled
+// PostgreSQL, and the CSI drivers default to a longer timeout than
+// DefaultRolloutTimeout (60s). Using WaitTimeout lets an explicit
+// --rollout-timeout override those waits without letting the 60s default
+// shorten them.
+func (c *Config) WaitTimeout(defaultTimeout time.Duration) time.Duration {
 	if c.rolloutTimeoutSet {
 		return c.RolloutTimeout
 	}
-	return historical
+	return defaultTimeout
 }
 
 // Manifest resolves a path under manifests/ate-install.

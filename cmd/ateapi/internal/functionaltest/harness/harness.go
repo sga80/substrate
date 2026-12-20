@@ -72,6 +72,8 @@ type Harness struct {
 
 	// preview makes the harness's Control clients opt in to preview features.
 	preview bool
+	// previewGates are the preview gates enabled in ate-api.
+	previewGates []string
 
 	t        *testing.T
 	ctx      context.Context
@@ -90,11 +92,21 @@ type Harness struct {
 type Option func(*Harness)
 
 // WithPreviewClient makes the harness's Control clients, and so its fixtures,
-// opt in to preview features, as kubectl ate --preview does. Every preview
-// gate is on in ate-api, so a test needs it to use a preview feature, such as
-// a template with an external volume.
+// opt in to preview features, as kubectl ate --preview does. A test needs it,
+// and WithPreviewServer, to use a preview feature, such as a template with an
+// external volume.
 func WithPreviewClient() Option {
 	return func(h *Harness) { h.preview = true }
+}
+
+// WithPreviewServer enables gates in ate-api, as ate-api-server's --preview
+// flag does. Without it, every preview gate is off.
+func WithPreviewServer(gates ...preview.Gate) Option {
+	return func(h *Harness) {
+		for _, g := range gates {
+			h.previewGates = append(h.previewGates, string(g))
+		}
+	}
 }
 
 // New starts an empty ate-api for t, built as ate-api's main builds it, with
@@ -138,7 +150,6 @@ func New(t *testing.T, opts ...Option) *Harness {
 		ControllerSPIFFEID:       installdefaults.ControllerSPIFFEID(ns),
 		EgressGatewaySPIFFEIDs:   []string{installdefaults.EgressSPIFFEID(ns)},
 		IngressRouterSPIFFEIDs:   []string{installdefaults.RouterSPIFFEID(ns)},
-		AteletSPIFFEID:           installdefaults.AteletSPIFFEID(ns),
 		APIServerSidecarSPIFFEID: installdefaults.APIServerSPIFFEID(ns),
 	})
 	if err != nil {
@@ -168,7 +179,7 @@ func New(t *testing.T, opts ...Option) *Harness {
 		AteletNamespace: ns,
 		AteletSPIFFEID:  installdefaults.AteletSPIFFEID(ns),
 		// Atelets are dialed in memory and without TLS, through the real
-		// lookup, dial and connection-cache path.
+		// lookup, dial and connection-pool path.
 		AteletDialerOptions: []controlapi.DialerOption{
 			controlapi.WithDialCredentials(func(string) (credentials.TransportCredentials, error) {
 				return insecure.NewCredentials(), nil
@@ -185,14 +196,8 @@ func New(t *testing.T, opts ...Option) *Harness {
 		ActorIDCAs:                &localca.ConcretePool{CAs: []*localca.CA{actorCA}, ActiveForSigning: "1"},
 		TemplateResyncInterval:    templateResync,
 		TemplateReconcilerWorkers: controlapi.DefaultTemplateReconcilerWorkers,
-		// Every gate is on, and a test uses a preview feature only through a
-		// harness WithPreviewClient, whose clients opt in.
-		//
-		// TODO: Start ate-api with no gates, as ate-api-server does, and let
-		// each test enable the ones it needs when it creates the harness, such
-		// as New(t, WithPreviewServer(preview.GateExternalVolumes)).
-		PreviewGates: preview.NewForTest(t, preview.All),
-		Meter:        noop.NewMeterProvider().Meter("ateapi"),
+		PreviewGates:              preview.NewForTest(t, h.previewGates...),
+		Meter:                     noop.NewMeterProvider().Meter("ateapi"),
 	})
 	if err != nil {
 		t.Fatalf("building ate-api: %v", err)

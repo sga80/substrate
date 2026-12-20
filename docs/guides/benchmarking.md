@@ -142,6 +142,28 @@ Four flags control the optional post-run measurements described in
 
 Test-specific flags are appended to the same command; see the sections below.
 
+### Glutton Benchmark
+
+`tests/glutton.py` runs `GluttonUser`. Each user creates actors and cycles each
+one through resume, pings and suspend.
+
+* `--glutton-template`: the ActorTemplate actors are created from (default
+  `glutton`). `glutton-node` serves the same ping and memory routes from
+  Node.js, but not `--cpu-cores`. The orchestrator installs the template
+  through the `glutton` workload.
+
+#### Glutton Reported Metrics
+
+* `CreateAtespace`, `CreateActor`, `ResumeActor`, `SuspendActor` (or
+  `SuspendActorAsync`), `DeleteActor`: client latency of each call.
+* `ResumeActorFirstResume`: an actor's first resume, from the golden snapshot.
+* `SuspendActorFirstSuspend` (or `SuspendActorAsyncFirstSuspend`) and
+  `ResumeActorAfterFirstSuspend`: an actor's first suspend and the resume
+  after it, the first from the actor's own snapshot. They are left out of the
+  `SuspendActor` and `ResumeActor` rows.
+* `ColdStart`: client latency of `CreateActor` plus the first resume.
+* `GluttonPing`: latency of each ping.
+
 ### DurDir Benchmark
 
 The DurDir benchmark evaluates actor suspend/resume performance, disk persistence overhead,
@@ -149,18 +171,24 @@ and state restoration latency when a durable directory is attached to the actor.
 
 #### DurDir Configuration Knobs
 
-* `--durdir-file-size-bytes`: Size in bytes of the data file (default `8388608` = 8 MiB).
+* `--durdir-file-size-bytes`: Size in bytes of each data file (default `8388608` = 8 MiB). Fixed per VU at bootstrap in multi-file mode.
+* `--durdir-read-bytes`: Bytes read each cycle after bootstrap in multi-file mode, rounded up to whole files (default `0` = read all files; requires `--durdir-num-files > 1`).
+* `--durdir-churn-bytes`: Bytes overwritten each cycle after bootstrap (default `0` = rewrite all data). Single-file mode uses a rotating cursor, and glutton computes and returns the whole-file SHA-256 after each overwrite so subsequent reads can verify durability (`DurDirOverwrite` latency includes reading and hashing the full file). Multi-file mode rounds up to whole files.
+* `--durdir-num-files`: Number of files written and read via `/runscript` (default `1` = single-file mode; max `65536`; fixed per VU at bootstrap). Because `/runscript` returns aggregated stats only, multi-file mode always streams reads server-side with `READ_MODE_DIGEST_ONLY` and verifies file counts and total byte counts rather than per-file SHA-256 digests.
+* `--durdir-access-mode`: Multi-file access pattern:
+  * `sequential` (default): Steps through files in order and rewrites with `WRITE_MODE_TRUNCATE`.
+  * `random`: Samples a uniform random subset of files each cycle and overwrites them in-place with `WRITE_MODE_OVERWRITE` (requires `--durdir-num-files > 1`).
 * `--resume-mode`: Resume trigger mode:
   * `explicit` (default): Client invokes the `ResumeActor` RPC before sending traffic.
   * `implicit`: Client sends traffic through the router without an explicit wake RPC, testing traffic-triggered resume.
-* `--durdir-read-mode`: Verification read mode:
+* `--durdir-read-mode`: Verification read mode for single-file mode (`--durdir-num-files=1`; multi-file `/runscript` mode always uses server-side `digest` reads):
   * `data` (default): Server returns full payload bytes for client-side SHA-256 verification.
   * `digest`: Server hashes the file and returns size and digest, reducing network transfer.
 * `--durdir-template`: ActorTemplate name:
   * `glutton-durdir-data` (default): Attaches a durable data directory without memory snapshot restore.
   * `glutton-durdir-full`: Attaches a durable data directory and performs a full memory snapshot restore.
   * `glutton-storage`: Attaches an external CSI volume instead of a durable
-    directory. `deploy_locust.sh` and `workloads/deploy.sh` deploy it only
+    directory. `deploy_locust.sh` and `deploy_workloads.sh` deploy it only
     when `--external-volume-class` names an existing `ExternalVolumeClass`. To
     run it on NFS, install with `go run ./cmd/ate-setup setup csi nfs` (with
     `ExternalVolumes` enabled on `ate-api-server`) and pass
@@ -174,7 +202,7 @@ and state restoration latency when a durable directory is attached to the actor.
 * `ResumeActor`: Actor resume latency.
 * `DurDirServeAfterResume`: First read after resume (measures page faults / lazy load overhead on restored volume).
 * `DurDirServeWarm`: Subsequent read within the same active cycle (cached state baseline).
-* `DurDirOverwrite`: In-place file overwrite with checksum verification.
+* `DurDirOverwrite`: File overwrite (full truncate-write, rotating partial write in single-file mode, or file-subset write in multi-file mode when `--durdir-churn-bytes` is set). Single-file mode verifies whole-file SHA-256; multi-file mode verifies file count and total written bytes via `/runscript`.
 
 ### Sweperf Benchmark
 
@@ -196,13 +224,13 @@ SWEPERF=benchmarking/workloads/manifests/sweperf
 python3 -m venv "${SWEPERF}/venv" && "${SWEPERF}/venv/bin/pip" install --require-hashes -r "${SWEPERF}/requirements.txt"
 "${SWEPERF}/venv/bin/python" "${SWEPERF}/generate_sweperf_templates.py" '*'
 "${SWEPERF}/venv/bin/python" "${SWEPERF}/generate_sweperf_templates.py" --check   # fail if generated/ is missing or stale
-hack/verify/benchmarking-python.sh   # unit tests, as CI runs them
+hack/test-benchmarking-python.sh   # unit tests, as CI runs them
 ```
 
 Deploy a task and the sweperf user class:
 
 ```bash
-WORKLOAD_TEMPLATES=sweperf-django-11099 ./benchmarking/workloads/deploy.sh --deploy
+./benchmarking/deploy_workloads.sh --deploy --template sweperf-django-11099
 ./benchmarking/locust/deploy.sh --deploy --user-class sweperf
 ```
 
@@ -219,6 +247,38 @@ from the template, so it must match the catalog.
   host-scale sweeps. Set it (about the size of the wake SLO) only to count completed tasks on
   a capacity-limited run; refusals then become wake latency, so read `ResumeWithRetry` as the
   wake time.
+
+To run sweperf from the orchestrator, add a `tests.yaml` entry with the sweperf
+stub. The orchestrator installs the selected tasks' templates and deletes them
+after the test:
+
+```yaml
+  - name: sweperf_django_150_users
+    type: locust
+    targetCluster: dev
+    file: /app/tests/sweperf.py
+    duration: 30m
+    users: 150
+    sandboxClass: microvm
+    workerWaitTimeout: 900
+    flags:
+      - "--sweperf-template"
+      - "sweperf-django-11099"
+      - "--sweperf-total-steps"
+      - "15"
+    workloads:
+      tasks: [django-11099]
+```
+
+* `workloads.tasks` lists task names or globs from the catalog, such as
+  `django-*`, or `"*"` for every task. Each must match at least one task.
+* Without a `workloads` block, the test installs only the task of its
+  `--sweperf-template` (default `sweperf-astropy-7336`).
+* The client runs only the `--sweperf-template` task, so it must be among the
+  selected tasks. Other selected tasks are installed but not run.
+* `workerWaitTimeout` also caps the wait for each golden snapshot.
+* A bad selection, an unknown task, or a template that isn't selected fails
+  before any cluster work.
 
 #### Sweperf Reported Metrics
 
@@ -239,6 +299,11 @@ ran inside the sandbox, as reported by `replay.py`.
 * `TaskCEL`: CEL summed over one task.
 * `TaskWallClock`: Client wall clock for one task, excluding inter-cycle think time and actor
   startup.
+* `ColdStart`: `CreateActor` until the new actor's sandbox answers `/status`.
+* `SuspendActorFirstSuspend` (or `SuspendActorAsyncFirstSuspend`) and
+  `ResumeActorAfterFirstSuspend`: the suspend that ends cycle 1 and the resume that starts
+  cycle 2, the first from the actor's own snapshot. They are left out of the `SuspendActor`
+  and `ResumeActor` rows.
 * `CreateAtespace`, `CreateActor`, `ResumeActor`, `SuspendActor`, `DeleteActor`: Server-side
   elapsed time for each control-plane RPC from the response trailer, or client time without one.
 * `<rpc>_rtt`: Client round trip for the RPC of the same name, recorded only when the trailer is
@@ -253,7 +318,7 @@ runs on a freshly started actor and its resume is a no-op. Its successful `Resum
 failures still are.
 
 The last cycle of a task is not suspended: the actor is deleted straight from running. A
-task of `n` cycles therefore records `n - 1` `SuspendActor` samples, and `TaskWallClock`
+task of `n` cycles therefore records `n - 1` suspend samples, and `TaskWallClock`
 does not include a final suspend. `DeleteActor` therefore times deleting a running actor,
 including its sandbox teardown, so it is not comparable with older runs that suspended the
 actor before deleting it.
@@ -342,7 +407,7 @@ Build the guest image from `agent-substrate/env` at commit `1c08a7a` (see
 then deploy the `ate-env` template and user class:
 
 ```bash
-ATE_ENV_IMAGE=<image> WORKLOAD_TEMPLATES=ate-env ./benchmarking/workloads/deploy.sh --deploy
+./benchmarking/deploy_workloads.sh --deploy --template ate-env --ate-env-image <image>
 ./benchmarking/locust/deploy.sh --deploy --user-class ate_env
 ```
 
@@ -726,9 +791,9 @@ RUN=<dest>/runs/<test>/run_date=<YYYY-MM-DD>/run_ts=<ts>/run_tag=<commit>
 gcloud storage cat "$RUN/stats.jsonl" | grep '"metric": "ladder_step_'
 ```
 
-`<dest>` is the orchestrator's `--dest`, and its log has the full `RUN` path
-on each `Uploaded ... -> gs://...` line. All runs of one orchestrator invocation
-share its `run_ts`.
+`<dest>` is the orchestrator's `--dest`, and the orchestrator prints the full
+`RUN` URI in its summary when `--dest` is set. All runs of one orchestrator
+invocation share its `run_ts`.
 
 ### Isolate Mode
 
@@ -738,11 +803,11 @@ installing substrate with a fake data plane:
 
 ```bash
 go run ./cmd/ate-setup deploy ate-system --fake-data-plane
-./benchmarking/workloads/deploy.sh --deploy --worker-count 200 \
+./benchmarking/deploy_workloads.sh --deploy --worker-count 200 \
   --fake-atelet-env FAKE_ATELET_DELAY=500ms
 ```
 
-`deploy.sh` deploys the usual WorkerPool, but the install serves it with two
+`deploy_workloads.sh` deploys the usual WorkerPool, but the install serves it with two
 fakes from `cmd/benchmarking/isolate/` instead of worker pods:
 
 * `fake-workersync` stands in for ate-controller's WorkerPool controller and
@@ -793,14 +858,14 @@ fake-atelet reads each tuning flag from a `FAKE_ATELET_<FLAG>` variable in the
 optional `fake-atelet-tuning` ConfigMap, which no install creates or resets:
 `FAKE_ATELET_DELAY` sets `--delay`, `FAKE_ATELET_DELAY_RESTORE` overrides it
 for Restore alone, and `FAKE_ATELET_MINT_ACTOR_CERTIFICATE=false` skips the
-certificate mint. `deploy.sh --fake-atelet-env NAME=VALUE`, repeatable, writes
+certificate mint. `deploy_workloads.sh --fake-atelet-env NAME=VALUE`, repeatable, writes
 that ConfigMap to exactly the given entries and restarts fake-atelet when it
 changes, before the WorkerPool is applied.
 
 Nothing answers behind the router, so the mode suits only a user class that
 sends the actors no requests, such as `resumepaused.py`, which resumes and
-pauses actors. In `tests.yaml`, an `isolate` block selects the mode, and its
-keys become `deploy.sh --fake-atelet-env` entries: `delay` sets
+pauses actors. In `tests.yaml`, an `isolate` block selects the mode, and `workers.py`
+writes its keys to the `fake-atelet-tuning` ConfigMap: `delay` sets
 `FAKE_ATELET_DELAY`, and so on.
 
 ### Viewing Traces
@@ -877,12 +942,16 @@ from `kubectl logs`.
 
 ## Benchmark output files
 
-A run writes the following to `--dest`. Each run produces them fresh; none of
-them are checked into the repository.
+A run uploads the following to `--dest` when set. `status.json`, and
+`stats.jsonl` when it fits in the ConfigMap, also come back through the
+status ConfigMap. Each run produces them fresh; none of them are checked
+into the repository.
 
-* `status.json`: `locust_exit_code` and `stats_generated`. Deliberately just
-  those two keys, because it is what CI orchestration reads to decide whether a
-  trial ran at all.
+* `status.json`: `locust_exit_code`, `stats_generated`, `alerts` (empty when none
+  fired), optional `evaluation_error`, and optional `observers`. Runners also
+  write `status.json` and (when within 1 MiB) `stats.jsonl` to a per-Job
+  `ConfigMap` in `benchmarking` when `--status-configmap` is set, for the
+  orchestrator to read.
 * `stats.csv`, `stats_history.csv`, `failures.csv`, `exceptions.csv`: Locust's
   own CSV output. `stats_history.csv` has a row per operation every second as
   well as the `Aggregated` row, so each operation's latency can be charted
@@ -900,8 +969,9 @@ them are checked into the repository.
   against them: a summary verdict, and per evaluation each condition with its
   CEL expression and verdict and every value its sources read. `stats.jsonl`
   then also has one `evaluation_<name>` row per evaluation and an
-  `evaluations` row for the summary. Evaluations never change `status.json` or
-  the exit code. See [evaluate/README.md](../../benchmarking/evaluate/README.md);
+  `evaluations` row for the summary. Evaluation verdicts never change the
+  runner exit code; fired alerts and any `evaluation_error` are recorded in
+  `status.json` for the orchestrator. See [evaluate/README.md](../../benchmarking/evaluate/README.md);
   to judge a stored run again, run `python3 -m evaluate <run> --from-run` from
   `benchmarking/`.
 
@@ -918,6 +988,15 @@ map holds the raw facts and the derived numbers side by side.
   recorded so the ratios below can be re-derived later, or recomputed against
   a different denominator.
 * `kubernetes_version`: the worker nodes' Kubernetes version (kubelet version).
+* `capacity_cores`, `capacity_ram_gb` (GiB): the worker nodes' full size,
+  before the kubelet's and system reservations. `zone`, `os_image`,
+  `kernel_version`, `container_runtime_version`, `node_architecture`: the
+  worker nodes' labels and node info. A mixed pool gives a sorted
+  comma-joined list.
+* `worker_image`: the worker container image, by digest when ko built it.
+  `microvm_assets`: for a microVM pool, the `microvm` SandboxConfig's default
+  version and the first 12 characters of each guest asset's sha256 for the
+  nodes' architecture, such as `v2:cloud-hypervisor=448af3d4e59b,...`.
 * `worker_actor_capacity`, `worker_memory_limit_gb` (GiB): the capacity each
   worker pod declares, its ateworker `--max-actors` (1000 when unset) and its
   container memory limit (null when unset, as the node bounds it instead).
@@ -930,7 +1009,9 @@ map holds the raw facts and the derived numbers side by side.
 * `metadata_<key>`: one per key of the free-form `--metadata '<json>'` object,
   for facts only the caller knows. Non-string values are stored as JSON, and
   null values are skipped. The orchestrator passes `cluster_name`,
-  `cluster_location` and `project_id` from the target cluster, plus any keys in
+  `cluster_location` and `project_id` from the target cluster, and for
+  microVM tests `kata_version` and `cloud_hypervisor_version`, the releases
+  `ate-setup` installs from the checkout. It also adds any keys in
   the `BENCHMARK_METADATA` environment variable (a JSON object) and in the
   test's own `--metadata` flag, whose keys win on conflict.
 * `actors_per_node`, `actors_per_vcpu`, `actors_per_gb_ram`: the most actors
@@ -989,6 +1070,12 @@ actually did, independent of what the load generator reported.
   keys name the device without `/dev/`, as in
   `node_disk_nvme0n1_write_p99_mb_s`. A device's keys are absent when it was
   never seen, and `null` when it was seen only outside the steady-state window.
+* `node_system.net_rx_mb_s`, `net_tx_mb_s`: network throughput (MiB/s),
+  from cAdvisor's root cgroup on the nodes hosting a worker pod, with every
+  node's samples pooled and `max` added.
+  A one-minute rate read every 10s. It sums only interfaces named `eth*`,
+  `eno*`, `enp*`, `ens*` or `enx*`: the node's NICs, without the host side of
+  each pod's interface.
 * `snapshots.size_p50_mb` through `size_p99_mb`: actor memory image sizes.
 * `snapshots.size_avg_mb`: mean memory image size.
 * `snapshots.restore_p50_s` through `restore_p99_s`, `restore_mean_s`, and the
